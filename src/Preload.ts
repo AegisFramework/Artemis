@@ -8,6 +8,11 @@ interface RequestInitWithPriority extends RequestInit {
   priority?: 'high' | 'low' | 'auto';
 }
 
+/**
+ * Load assets before they are needed: images (decoded), audio (into an
+ * AudioBuffer), fonts, stylesheets, scripts and other files, and the Cache
+ * API.
+ */
 export class Preload {
   /**
    * Preload and decode an image. Decoding prevents the image from still having
@@ -32,7 +37,7 @@ export class Preload {
    * @returns Promise<HTMLImageElement[]>
    */
   static async images(routes: string[]): Promise<HTMLImageElement[]> {
-    return Promise.all(routes.map(route => Preload.image(route)));
+    return Promise.all(routes.map((route) => Preload.image(route)));
   }
 
   /**
@@ -61,7 +66,7 @@ export class Preload {
    * @returns Promise<Response[]>
    */
   static async files(routes: string[], priority: 'high' | 'low' | 'auto' = 'low'): Promise<Response[]> {
-    return Promise.all(routes.map(route => Preload.file(route, priority)));
+    return Promise.all(routes.map((route) => Preload.file(route, priority)));
   }
 
   /**
@@ -102,7 +107,7 @@ export class Preload {
       const cache = await caches.open(cacheName);
       await cache.add(url);
     } catch (error) {
-      throw new Error(`Failed to cache "${url}": ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`Failed to cache "${url}": ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
 
@@ -122,7 +127,7 @@ export class Preload {
       const cache = await caches.open(cacheName);
       await cache.addAll(urls);
     } catch (error) {
-      throw new Error(`Failed to cache URLs: ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`Failed to cache URLs: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
 
@@ -240,7 +245,7 @@ export class Preload {
     const shouldCloseContext = !audioContext;
 
     try {
-      return await Promise.all(urls.map(url => Preload.audio(url, ctx)));
+      return await Promise.all(urls.map((url) => Preload.audio(url, ctx)));
     } finally {
       if (shouldCloseContext) {
         await ctx.close();

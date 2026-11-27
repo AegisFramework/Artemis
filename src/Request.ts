@@ -4,11 +4,19 @@
  * ==============================
  */
 
+/** The data of a request: query parameters for GET, HEAD and DELETE, the body otherwise. */
 export type RequestData = Record<string, unknown> | FormData;
 
+/**
+ * The options of a request: those of `fetch()` (`headers`, `credentials`,
+ * `signal`…), but the body and method, which the request method sets, and
+ * a `timeout` in milliseconds.
+ */
 export interface RequestOptions extends Omit<RequestInit, 'body' | 'method'> {
   headers?: Record<string, string>;
-  timeout?: number; // Timeout in milliseconds
+
+  /** How long to wait for the response, in milliseconds, before rejecting with a RequestTimeoutError. */
+  timeout?: number;
 }
 
 /**
@@ -38,6 +46,10 @@ export class RequestTimeoutError extends Error {
   }
 }
 
+/**
+ * An HTTP client on the Fetch API: a method per HTTP verb, JSON, text,
+ * Blob and ArrayBuffer helpers, timeouts, and errors for failed responses.
+ */
 export class Request {
   /**
    * Serialize data to URL query string
@@ -49,24 +61,33 @@ export class Request {
   static serialize(data: RequestData, prefix?: string): string {
     if (data instanceof FormData) {
       const params = new URLSearchParams();
+
       data.forEach((value, key) => {
         if (typeof value === 'string') {
           params.append(key, value);
         }
       });
+
       return params.toString();
     }
 
     const params: string[] = [];
 
     for (const [key, value] of Object.entries(data)) {
-      if (value === undefined || value === null) continue;
+      if (value === undefined || value === null) {
+        continue;
+      }
 
       const paramKey = prefix ? `${prefix}[${key}]` : key;
 
       if (Array.isArray(value)) {
         value.forEach((item, index) => {
-          if (typeof item === 'object' && item !== null) {
+          if (item === undefined || item === null) {
+            // Skip nullish array items, consistent with top-level null handling
+            return;
+          }
+
+          if (typeof item === 'object') {
             params.push(Request.serialize(item as Record<string, unknown>, `${paramKey}[${index}]`));
           } else {
             params.push(`${encodeURIComponent(paramKey)}[]=${encodeURIComponent(String(item))}`);
@@ -93,8 +114,8 @@ export class Request {
     } catch {
       try {
         return new URL(url, window.location.origin);
-      } catch (e) {
-        throw new Error(`Invalid URL: "${url}"`);
+      } catch (error) {
+        throw new Error(`Invalid URL: "${url}"`, { cause: error });
       }
     }
   }
@@ -119,11 +140,64 @@ export class Request {
     return { controller, timeoutId };
   }
 
+  /**
+   * Combine an optional user-provided AbortSignal with the internal timeout
+   * signal so external cancellation keeps working alongside the timeout
+   *
+   * @param userSignal - Signal provided through the request options
+   * @param timeoutSignal - Signal controlled by the request timeout
+   * @returns The combined signal plus a cleanup that detaches any listeners
+   * the manual fallback attached (long-lived user signals would otherwise
+   * accumulate one retained controller per request)
+   */
+  private static combineSignals(
+    userSignal: AbortSignal | null | undefined,
+    timeoutSignal: AbortSignal,
+  ): { signal: AbortSignal; cleanup: () => void } {
+    if (!userSignal) {
+      return { signal: timeoutSignal, cleanup: () => undefined };
+    }
+
+    if (typeof AbortSignal.any === 'function') {
+      return { signal: AbortSignal.any([userSignal, timeoutSignal]), cleanup: () => undefined };
+    }
+
+    const controller = new AbortController();
+    const detach: Array<() => void> = [];
+
+    for (const signal of [userSignal, timeoutSignal]) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+        break;
+      }
+
+      const onAbort = () => controller.abort(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      detach.push(() => signal.removeEventListener('abort', onAbort));
+    }
+
+    return {
+      signal: controller.signal,
+      cleanup: () => detach.forEach((run) => run()),
+    };
+  }
+
+  /**
+   * Find a header key case-insensitively
+   *
+   * @param headers - Headers record to search
+   * @param name - Header name to look for
+   */
+  private static findHeaderKey(headers: Record<string, string>, name: string): string | undefined {
+    const lowerName = name.toLowerCase();
+    return Object.keys(headers).find((key) => key.toLowerCase() === lowerName);
+  }
+
   private static async send(
     method: string,
     url: string,
     data: RequestData = {},
-    options: RequestOptions = {}
+    options: RequestOptions = {},
   ): Promise<Response> {
     const { timeout, ...fetchOptions } = options;
     const urlObj = Request.parseUrl(url);
@@ -131,7 +205,12 @@ export class Request {
     const headers = { ...fetchOptions.headers };
 
     if (['GET', 'DELETE', 'HEAD'].includes(method.toUpperCase())) {
-      if (data && typeof data === 'object' && !(data instanceof FormData)) {
+      if (data instanceof FormData) {
+        // Only string entries can go in the query string; serialize() skips File/Blob values
+        const serialized = Request.serialize(data);
+        const formParams = new URLSearchParams(serialized);
+        formParams.forEach((value, key) => urlObj.searchParams.append(key, value));
+      } else if (data && typeof data === 'object') {
         Object.entries(data).forEach(([key, val]) => {
           if (val !== undefined && val !== null) {
             if (typeof val === 'object') {
@@ -146,28 +225,30 @@ export class Request {
         });
       }
     } else {
-      const contentType = headers['Content-Type'] || headers['content-type'];
+      const contentTypeKey = Request.findHeaderKey(headers, 'Content-Type');
+      const contentType = contentTypeKey ? headers[contentTypeKey] : undefined;
 
       if (data instanceof FormData) {
-        // Browser automatically sets Content-Type to multipart/form-data with boundary
-        // Removing both cases to let the browser do its job
-        delete headers['Content-Type'];
-        delete headers['content-type'];
+        // Browser automatically sets Content-Type to multipart/form-data with
+        // boundary, remove any user-set header to let the browser do its job
+        if (contentTypeKey) {
+          delete headers[contentTypeKey];
+        }
+
         body = data;
-      } else if (contentType === 'application/json') {
+      } else if (contentType && contentType.toLowerCase().startsWith('application/json')) {
         body = JSON.stringify(data);
       } else {
         if (!contentType) {
           headers['Content-Type'] = 'application/x-www-form-urlencoded';
         }
 
-        const params = new URLSearchParams();
-        Object.entries(data).forEach(([k, v]) => params.append(k, String(v)));
-        body = params;
+        body = Request.serialize(data);
       }
     }
 
     const { controller, timeoutId } = Request.createTimeoutController(timeout, url);
+    const { signal, cleanup } = Request.combineSignals(fetchOptions.signal, controller.signal);
 
     try {
       const response = await fetch(urlObj.toString(), {
@@ -175,11 +256,13 @@ export class Request {
         method,
         headers,
         body,
-        signal: controller.signal
+        signal,
       });
 
       return response;
     } finally {
+      cleanup();
+
       if (timeoutId) {
         clearTimeout(timeoutId);
       }
@@ -258,16 +341,28 @@ export class Request {
    * @param url - Request URL
    * @param data - Query parameters
    * @param options - Request options
+   * @returns The parsed JSON body, or null when the response has no body
    * @throws {RequestError} If the response is not ok
    */
-  static async json<T = unknown>(url: string, data: RequestData = {}, options: RequestOptions = {}): Promise<T> {
+  static async json<T = unknown>(url: string, data: RequestData = {}, options: RequestOptions = {}): Promise<T | null> {
     const response = await Request.get(url, data, options);
 
     if (!response.ok) {
       throw new RequestError(response);
     }
 
-    return response.json();
+    // 204 No Content and 205 Reset Content responses carry no body by definition
+    if (response.status === 204 || response.status === 205) {
+      return null;
+    }
+
+    const text = await response.text();
+
+    if (!text) {
+      return null;
+    }
+
+    return JSON.parse(text) as T;
   }
 
   /**
@@ -276,17 +371,41 @@ export class Request {
    * @param url - Request URL
    * @param data - Request body
    * @param options - Request options
+   * @returns The parsed JSON body, or null when the response has no body
    * @throws {RequestError} If the response is not ok
    */
-  static async postJson<T = unknown>(url: string, data: RequestData, options: RequestOptions = {}): Promise<T> {
-    const headers = { ...options.headers, 'Content-Type': 'application/json' };
+  static async postJson<T = unknown>(url: string, data: RequestData, options: RequestOptions = {}): Promise<T | null> {
+    const headers = { ...options.headers };
+
+    // Replace any user-set Content-Type regardless of casing: leaving a
+    // differently-cased one in place would send conflicting headers, and
+    // send() would serialize the body for the wrong media type.
+    const existingContentType = Request.findHeaderKey(headers, 'Content-Type');
+
+    if (existingContentType !== undefined) {
+      delete headers[existingContentType];
+    }
+
+    headers['Content-Type'] = 'application/json';
+
     const response = await Request.post(url, data, { ...options, headers });
 
     if (!response.ok) {
       throw new RequestError(response);
     }
 
-    return response.json();
+    // 204 No Content and 205 Reset Content responses carry no body by definition
+    if (response.status === 204 || response.status === 205) {
+      return null;
+    }
+
+    const text = await response.text();
+
+    if (!text) {
+      return null;
+    }
+
+    return JSON.parse(text) as T;
   }
 
   /**

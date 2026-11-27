@@ -1,16 +1,22 @@
+import houseStyle from '@aegis-framework/eslint-config';
 import eslint from '@eslint/js';
+import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default [
+  {
+    ignores: [
+      'dist/',
+      '.claude/',
+    ],
+  },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
+  ...houseStyle,
   {
-    files: ['**/*.ts'],
+    files: ['test/index.js'],
     languageOptions: {
-      parserOptions: {
-        tsconfigRootDir: import.meta.dirname,
-        project: ['tsconfig.json'],
-      },
+      globals: globals.browser,
     },
   },
   {
@@ -21,14 +27,4 @@ export default [
       '@typescript-eslint/no-unused-vars': 'off',
     },
   },
-  {
-    ignores: [
-      'dist',
-      'docs',
-      'test',
-      '.yarn',
-      '.pnp.loader.mjs',
-      '.pnp.cjs',
-    ],
-  }
 ];

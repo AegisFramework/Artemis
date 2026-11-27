@@ -4,16 +4,26 @@
  * ==============================
  */
 
+/**
+ * What `$_()` and `new DOM()` accept: a CSS selector, an element, a list of
+ * elements (an array, a NodeList), another DOM collection, or null for an
+ * empty one.
+ */
 export type DOMSelector<E extends HTMLElement = HTMLElement> = string | E | E[] | Element | Element[] | NodeList | NodeListOf<E> | DOM<E> | null;
 
+/** CSS properties and their values, for `style()`: `{ 'background-color': '#fff', opacity: 0.5 }`. */
 export type StyleProperties = Record<string, string | number>;
 
+/** An element's position relative to the document, as `offset()` gives it, in pixels. */
 export interface DOMOffset {
   top: number;
   left: number;
 }
 
+/** An event listener, for `on()` and the event shortcuts (`click()`, `keyup()`…). */
 export type EventCallback = (event: Event) => void;
+
+/** What `each()` calls for every element of a collection, with its index. */
 export type ElementCallback<E extends HTMLElement = HTMLElement> = (element: E, index: number) => void;
 
 interface StoredHandler {
@@ -22,7 +32,20 @@ interface StoredHandler {
   wrappedListener: EventListener;
 }
 
-const eventHandlers = new WeakMap<Element, Map<string, StoredHandler[]>>();
+const EVENT_HANDLERS = new WeakMap<Element, Map<string, StoredHandler[]>>();
+
+/**
+ * Convert a camelCase CSS property name to kebab-case
+ */
+const camelCaseToKebabCase = (property: string): string => {
+  // CSS custom properties are case-sensitive: --brandColor and
+  // --brand-color are different variables, so never rewrite them
+  if (property.startsWith('--')) {
+    return property;
+  }
+
+  return property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+};
 
 /**
  * Simple DOM manipulation functions
@@ -73,7 +96,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param newClass - Class name to add
    */
   addClass(newClass: string): this {
-    this.collection.forEach(element => element.classList.add(newClass));
+    this.collection.forEach((element) => element.classList.add(newClass));
     return this;
   }
 
@@ -83,9 +106,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param oldClass - Class name to remove (if omitted, removes all classes)
    */
   removeClass(oldClass?: string): this {
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       if (!oldClass) {
-        element.className = '';
+        element.removeAttribute('class');
       } else {
         element.classList.remove(oldClass);
       }
@@ -100,10 +123,10 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param classes - Space-separated class names to toggle
    */
   toggleClass(classes: string): this {
-    const classList = classes.split(' ');
+    const classList = classes.trim().split(/\s+/).filter(Boolean);
 
-    this.collection.forEach(element => {
-      classList.forEach(c => element.classList.toggle(c));
+    this.collection.forEach((element) => {
+      classList.forEach((c) => element.classList.toggle(c));
     });
 
     return this;
@@ -119,24 +142,27 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       return false;
     }
 
-    return this.collection.every(element => element.classList.contains(classToCheck));
+    return this.collection.every((element) => element.classList.contains(classToCheck));
   }
 
   /**
    * Get or set the value of form elements
    */
   value(value: string | number): this;
+
   value(): string | undefined;
+
   value(value?: string | number): this | string | undefined {
     if (value !== undefined) {
       const valueString = String(value);
+
       for (const element of this.collection) {
         if (
-          element instanceof HTMLInputElement ||
-          element instanceof HTMLTextAreaElement ||
-          element instanceof HTMLSelectElement ||
-          element instanceof HTMLButtonElement ||
-          element instanceof HTMLOptionElement
+          element instanceof HTMLInputElement
+          || element instanceof HTMLTextAreaElement
+          || element instanceof HTMLSelectElement
+          || element instanceof HTMLButtonElement
+          || element instanceof HTMLOptionElement
         ) {
           element.value = valueString;
         }
@@ -152,11 +178,11 @@ export class DOM<E extends HTMLElement = HTMLElement> {
     const first = this.collection[0];
 
     if (
-      first instanceof HTMLInputElement ||
-      first instanceof HTMLTextAreaElement ||
-      first instanceof HTMLSelectElement ||
-      first instanceof HTMLButtonElement ||
-      first instanceof HTMLOptionElement
+      first instanceof HTMLInputElement
+      || first instanceof HTMLTextAreaElement
+      || first instanceof HTMLSelectElement
+      || first instanceof HTMLButtonElement
+      || first instanceof HTMLOptionElement
     ) {
       return first.value;
     }
@@ -252,13 +278,15 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       return this;
     }
 
-    this.collection.forEach(element => {
-      events.forEach(eventName => {
+    this.collection.forEach((element) => {
+      events.forEach((eventName) => {
         const listener: EventListener = isDelegation && selector
           ? (e: Event) => {
             const target = e.target;
+
             if (target instanceof Element) {
               const match = target.closest(selector);
+
               if (match && element.contains(match)) {
                 callbackFunction.call(match, e);
               }
@@ -266,12 +294,11 @@ export class DOM<E extends HTMLElement = HTMLElement> {
           }
           : callbackFunction;
 
-        if (!eventHandlers.has(element)) {
-          eventHandlers.set(element, new Map());
+        if (!EVENT_HANDLERS.has(element)) {
+          EVENT_HANDLERS.set(element, new Map());
         }
 
-        const elementHandlers = eventHandlers.get(element)!;
-
+        const elementHandlers = EVENT_HANDLERS.get(element)!;
 
         if (!elementHandlers.has(eventName)) {
           elementHandlers.set(eventName, []);
@@ -280,7 +307,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
         elementHandlers.get(eventName)!.push({
           selector,
           originalCallback: callbackFunction,
-          wrappedListener: listener
+          wrappedListener: listener,
         });
 
         element.addEventListener(eventName, listener, false);
@@ -298,8 +325,8 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param callback - Callback function (required if using delegation removal)
    */
   off(eventNames?: string, targetOrCallback?: string | EventCallback, callback?: EventCallback): this {
-    this.collection.forEach(element => {
-      const elementHandlers = eventHandlers.get(element);
+    this.collection.forEach((element) => {
+      const elementHandlers = EVENT_HANDLERS.get(element);
 
       if (!elementHandlers) {
         return;
@@ -310,7 +337,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       const selector = isDelegation ? (targetOrCallback as string) : undefined;
       const callbackToRemove = isDelegation ? callback : (targetOrCallback as EventCallback | undefined);
 
-      events.forEach(eventName => {
+      events.forEach((eventName) => {
         const handlers = elementHandlers.get(eventName);
 
         if (!handlers) {
@@ -318,7 +345,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
         }
 
         // Find all the handlers we need to remove
-        const toRemove = handlers.filter(handler => {
+        const toRemove = handlers.filter((handler) => {
           if (callbackToRemove && handler.originalCallback !== callbackToRemove) {
             return false;
           }
@@ -330,11 +357,11 @@ export class DOM<E extends HTMLElement = HTMLElement> {
           return true;
         });
 
-        toRemove.forEach(handler => {
+        toRemove.forEach((handler) => {
           element.removeEventListener(eventName, handler.wrappedListener);
         });
 
-        const remaining = handlers.filter(handler => !toRemove.includes(handler));
+        const remaining = handlers.filter((handler) => !toRemove.includes(handler));
 
         if (remaining.length > 0) {
           elementHandlers.set(eventName, remaining);
@@ -344,7 +371,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       });
 
       if (elementHandlers.size === 0) {
-        eventHandlers.delete(element);
+        EVENT_HANDLERS.delete(element);
       }
     });
 
@@ -360,8 +387,8 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   trigger(eventNames: string, detail?: unknown): this {
     const events = eventNames.split(' ');
 
-    this.collection.forEach(element => {
-      events.forEach(eventName => {
+    this.collection.forEach((element) => {
+      events.forEach((eventName) => {
         const customEvent = detail !== undefined
           ? new CustomEvent(eventName, { detail, bubbles: true, cancelable: true })
           : new Event(eventName, { bubbles: true, cancelable: true });
@@ -379,7 +406,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param selector - CSS selector to match
    */
   filter(selector: string): DOM<E> {
-    return new DOM<E>(this.collection.filter(element => element.matches(selector)));
+    return new DOM<E>(this.collection.filter((element) => element.matches(selector)));
   }
 
   /**
@@ -396,10 +423,12 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param value - Value to set (if omitted, returns current value)
    */
   data(name: string): string | undefined;
+
   data(name: string, value: string): this;
+
   data(name: string, value?: string): this | string | undefined {
     if (value !== undefined) {
-      this.collection.forEach(element => element.dataset[name] = value);
+      this.collection.forEach((element) => element.dataset[name] = value);
       return this;
     }
 
@@ -412,7 +441,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param name - Data attribute name to remove
    */
   removeData(name: string): this {
-    this.collection.forEach(element => delete element.dataset[name]);
+    this.collection.forEach((element) => delete element.dataset[name]);
     return this;
   }
 
@@ -420,7 +449,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Get or set text content
    */
   text(value: string | number): this;
+
   text(): string | undefined;
+
   text(value?: string | number): this | string | undefined {
     if (value !== undefined) {
       const valueString = String(value);
@@ -443,7 +474,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Get or set HTML content
    */
   html(value: string | number): this;
+
   html(): string | undefined;
+
   html(value?: string | number): this | string | undefined {
     if (value !== undefined) {
       const valueString = String(value);
@@ -451,6 +484,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       for (const element of this.collection) {
         element.innerHTML = valueString;
       }
+
       return this;
     }
 
@@ -545,9 +579,8 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Check if any element in the collection is visible
    */
   isVisible(): boolean {
-    return this.collection.some(element =>
-      element.style.display !== 'none' && element.offsetWidth > 0 && element.offsetHeight > 0
-    );
+    return this.collection.some((element) =>
+      element.style.display !== 'none' && element.offsetWidth > 0 && element.offsetHeight > 0);
   }
 
   /**
@@ -556,7 +589,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   parent(): DOM {
     const parents = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       if (element.parentElement) {
         parents.add(element.parentElement);
       }
@@ -571,8 +604,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   parents(): DOM {
     const ancestors = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       let parent = element.parentElement;
+
       while (parent) {
         ancestors.add(parent);
         parent = parent.parentElement;
@@ -613,7 +647,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
 
     return {
       top: rect.top + window.scrollY,
-      left: rect.left + window.scrollX
+      left: rect.left + window.scrollX,
     };
   }
 
@@ -647,7 +681,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   closest(selector: string): DOM {
     const found = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       const match = element.closest(selector);
 
       if (match) {
@@ -665,10 +699,12 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param value - Value to set (if omitted, returns current value)
    */
   attribute(attr: string): string | null | undefined;
+
   attribute(attr: string, value: string | number): this;
+
   attribute(attr: string, value?: string | number): this | string | null | undefined {
     if (value !== undefined) {
-      this.collection.forEach(element => element.setAttribute(attr, String(value)));
+      this.collection.forEach((element) => element.setAttribute(attr, String(value)));
       return this;
     }
 
@@ -681,7 +717,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param attr - Attribute name to remove
    */
   removeAttribute(attr: string): this {
-    this.collection.forEach(element => element.removeAttribute(attr));
+    this.collection.forEach((element) => element.removeAttribute(attr));
     return this;
   }
 
@@ -695,7 +731,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       return false;
     }
 
-    return this.collection.every(element => element.hasAttribute(attribute));
+    return this.collection.every((element) => element.hasAttribute(attribute));
   }
 
   /**
@@ -704,7 +740,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param content - HTML string to insert
    */
   after(content: string): this {
-    this.collection.forEach(element => element.insertAdjacentHTML('afterend', content));
+    this.collection.forEach((element) => element.insertAdjacentHTML('afterend', content));
     return this;
   }
 
@@ -714,7 +750,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param content - HTML string to insert
    */
   before(content: string): this {
-    this.collection.forEach(element => element.insertAdjacentHTML('beforebegin', content));
+    this.collection.forEach((element) => element.insertAdjacentHTML('beforebegin', content));
     return this;
   }
 
@@ -722,19 +758,21 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Get or set CSS styles
    */
   style(prop: string): string;
+
   style(prop: StyleProperties): this;
   style(prop: string, value: string): this;
+
   style(properties: string | StyleProperties, value?: string): this | string {
     if (typeof properties === 'string' && value === undefined) {
-      return this.length > 0 ? this.collection[0].style.getPropertyValue(properties) : '';
+      return this.length > 0 ? this.collection[0].style.getPropertyValue(camelCaseToKebabCase(properties)) : '';
     }
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       if (typeof properties === 'string' && value !== undefined) {
-        element.style.setProperty(properties, value);
+        element.style.setProperty(camelCaseToKebabCase(properties), value);
       } else if (typeof properties === 'object') {
         Object.entries(properties).forEach(([k, v]) => {
-          element.style.setProperty(k, String(v));
+          element.style.setProperty(camelCaseToKebabCase(k), String(v));
         });
       }
     });
@@ -749,7 +787,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param options - Animation options
    */
   animate(keyframes: Keyframe[] | PropertyIndexedKeyframes, options: number | KeyframeAnimationOptions): this {
-    this.collection.forEach(element => element.animate(keyframes, options));
+    this.collection.forEach((element) => element.animate(keyframes, options));
     return this;
   }
 
@@ -794,6 +832,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
 
       animation.onfinish = () => {
         element.style.display = 'none';
+
         if (callback && index === this.collection.length - 1) {
           callback();
         }
@@ -813,14 +852,14 @@ export class DOM<E extends HTMLElement = HTMLElement> {
       return false;
     }
 
-    return this.collection.every(element => element.matches(selector));
+    return this.collection.every((element) => element.matches(selector));
   }
 
   /**
    * Remove all elements from the DOM
    */
   remove(): this {
-    this.collection.forEach(element => element.remove());
+    this.collection.forEach((element) => element.remove());
     return this;
   }
 
@@ -828,7 +867,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Remove all child elements
    */
   empty(): this {
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       element.innerHTML = '';
     });
 
@@ -841,7 +880,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param deep - Whether to clone child nodes (default: true)
    */
   clone(deep: boolean = true): DOM<E> {
-    const clones = this.collection.map(element => element.cloneNode(deep) as E);
+    const clones = this.collection.map((element) => element.cloneNode(deep) as E);
     return new DOM<E>(clones);
   }
 
@@ -869,7 +908,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * Reset form elements
    */
   reset(): this {
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       if (element instanceof HTMLFormElement) {
         element.reset();
       }
@@ -885,12 +924,15 @@ export class DOM<E extends HTMLElement = HTMLElement> {
    * @param value - Value to set (if omitted, returns current value)
    */
   property<K extends keyof E>(name: K, value: E[K]): this;
+
   property<K extends keyof E>(name: K): E[K] | undefined;
+
   property<K extends keyof E>(name: K, value?: E[K]): this | E[K] | undefined {
     if (value !== undefined) {
-      this.collection.forEach(element => {
+      this.collection.forEach((element) => {
         element[name] = value;
       });
+
       return this;
     }
 
@@ -907,9 +949,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   siblings(): DOM {
     const siblings = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       if (element.parentElement) {
-        Array.from(element.parentElement.children).forEach(sibling => {
+        Array.from(element.parentElement.children).forEach((sibling) => {
           if (sibling !== element && sibling instanceof HTMLElement) {
             siblings.add(sibling);
           }
@@ -926,8 +968,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   next(): DOM {
     const nexts = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       const next = element.nextElementSibling;
+
       if (next instanceof HTMLElement) {
         nexts.add(next);
       }
@@ -942,8 +985,9 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   prev(): DOM {
     const prevs = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
+    this.collection.forEach((element) => {
       const prev = element.previousElementSibling;
+
       if (prev instanceof HTMLElement) {
         prevs.add(prev);
       }
@@ -958,8 +1002,8 @@ export class DOM<E extends HTMLElement = HTMLElement> {
   children(): DOM {
     const allChildren = new Set<HTMLElement>();
 
-    this.collection.forEach(element => {
-      Array.from(element.children).forEach(child => {
+    this.collection.forEach((element) => {
+      Array.from(element.children).forEach((child) => {
         if (child instanceof HTMLElement) {
           allChildren.add(child);
         }
@@ -978,6 +1022,7 @@ export class DOM<E extends HTMLElement = HTMLElement> {
     if (this.length > 0) {
       this.collection[0].scrollIntoView(options);
     }
+
     return this;
   }
 }
@@ -987,22 +1032,22 @@ export class DOM<E extends HTMLElement = HTMLElement> {
  *
  * @param selector - CSS selector, Element, or collection
  */
-export function $_<E extends HTMLElement = HTMLElement>(selector: DOMSelector<E>): DOM<E> {
+export const $_ = <E extends HTMLElement = HTMLElement>(selector: DOMSelector<E>): DOM<E> => {
   return new DOM<E>(selector);
-}
+};
 
 /**
  * Execute a callback when the DOM is ready
  *
  * @param callback - Function to execute
  */
-export function $_ready(callback: () => void): void {
+export const $_ready = (callback: () => void): void => {
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', callback);
   } else {
     callback();
   }
-}
+};
 
 /**
  * Create a new element
@@ -1010,10 +1055,10 @@ export function $_ready(callback: () => void): void {
  * @param tagName - HTML tag name
  * @param attributes - Optional attributes to set
  */
-export function $_create<K extends keyof HTMLElementTagNameMap>(
+export const $_create = <K extends keyof HTMLElementTagNameMap>(
   tagName: K,
-  attributes?: Record<string, string>
-): DOM<HTMLElementTagNameMap[K]> {
+  attributes?: Record<string, string>,
+): DOM<HTMLElementTagNameMap[K]> => {
   const element = document.createElement(tagName);
 
   if (attributes) {
@@ -1023,4 +1068,4 @@ export function $_create<K extends keyof HTMLElementTagNameMap>(
   }
 
   return new DOM<HTMLElementTagNameMap[K]>(element);
-}
+};

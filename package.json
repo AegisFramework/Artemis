@@ -1,6 +1,6 @@
 {
 	"name": "@aegis-framework/artemis",
-	"version": "0.6.0",
+	"version": "0.7.0",
 	"description": "Aegis Framework Javascript Library",
 	"type": "module",
 	"main": "./dist/artemis.js",
@@ -12,18 +12,14 @@
 			"import": "./dist/artemis.js",
 			"default": "./dist/artemis.js"
 		},
-		"./browser": {
-			"types": "./dist/types/browser.d.ts",
-			"import": "./dist/artemis.browser.js",
-			"default": "./dist/artemis.browser.js"
-		}
+		"./package.json": "./package.json"
 	},
 	"sideEffects": [
 		"./dist/artemis.browser.js"
 	],
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/AegisFramework/Artemis.git"
+		"url": "git+https://github.com/AegisFramework/Artemis.git"
 	},
 	"bugs": {
 		"url": "https://github.com/AegisFramework/Artemis/issues"
@@ -39,27 +35,30 @@
 		"library"
 	],
 	"scripts": {
-		"build": "bun run clean && bun run lint && bun run check && bun run build:module && bun run build:legacy && bun run build:types",
-		"build:module": "bun build ./src/index.ts --target browser --format esm --outdir ./dist --sourcemap=linked --minify && mv ./dist/index.js ./dist/artemis.js && mv ./dist/index.js.map ./dist/artemis.js.map && sed -i 's/index.js.map/artemis.js.map/' ./dist/artemis.js",
-		"build:legacy": "bun build ./src/browser.ts --target browser --format esm --outdir ./dist --sourcemap=linked --minify && mv ./dist/browser.js ./dist/artemis.browser.js && mv ./dist/browser.js.map ./dist/artemis.browser.js.map && sed -i 's/browser.js.map/artemis.browser.js.map/' ./dist/artemis.browser.js",
+		"build": "bun run clean && bun run lint && bun run check && bun run build:bundles && bun run build:types",
+		"build:bundles": "bun scripts/build.ts",
 		"build:types": "tsc --emitDeclarationOnly --declarationDir ./dist/types",
 		"check": "tsc --noEmit",
-		"lint": "eslint ./src/**/*.ts",
-		"clean": "rm -rf dist",
-		"test": "bun test"
+		"check:package": "publint && attw --pack . --profile esm-only",
+		"lint": "eslint .",
+		"clean": "bun scripts/clean.ts",
+		"test": "bun test",
+		"prepublishOnly": "bun run build && bun run check:package"
 	},
 	"devDependencies": {
-		"@babel/eslint-parser": "^7.28.5",
-		"@eslint/js": "^9.39.2",
-		"@typescript-eslint/eslint-plugin": "^8.50.0",
-		"@typescript-eslint/parser": "^8.50.0",
-		"bun": "^1.3.5",
-		"eslint": "^9.39.2",
-		"fake-indexeddb": "^6.2.5",
-		"happy-dom": "^20.9.0",
+		"@aegis-framework/eslint-config": "^0.1.0",
+		"@arethetypeswrong/cli": "^0.18.5",
+		"@eslint/js": "^10.0.1",
+		"@typescript/native": "npm:typescript@^7.0.2",
+		"bun": "^1.4.5",
+		"eslint": "^10.15.0",
+		"fake-indexeddb": "^6.2.8",
+		"globals": "^17.14.0",
+		"happy-dom": "^21.0.4",
 		"http-server": "^14.1.1",
-		"typescript": "^5.9.3",
-		"typescript-eslint": "^8.50.0"
+		"publint": "^0.3.25",
+		"typescript": "npm:@typescript/typescript6@^6.0.2",
+		"typescript-eslint": "^8.74.0"
 	},
 	"files": [
 		"dist/",

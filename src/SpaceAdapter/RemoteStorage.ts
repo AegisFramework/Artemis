@@ -4,20 +4,10 @@
  * ==============================
  */
 
-import { Request, RequestError } from '../Request';
-import type { RequestOptions } from '../Request';
-import type { RemoteStorageConfiguration, StorageValue, KeyValueResult, SpaceAdapterInterface } from './types';
-import { normalizeUrl } from './types';
-
-/**
- * Error thrown when a key is not found in storage
- */
-export class KeyNotFoundError extends Error {
-  constructor(key: string) {
-    super(`Key "${key}" not found in remote storage`);
-    this.name = 'KeyNotFoundError';
-  }
-}
+import { Request, RequestError } from '../Request.js';
+import type { RequestOptions } from '../Request.js';
+import { isPlainObject, KeyNotFoundError, normalizeUrl } from './types.js';
+import type { KeyValueResult, RemoteStorageConfiguration, SpaceAdapterInterface, StorageValue } from './types.js';
 
 /**
  * Wire-format marker. Request bodies must be JSON objects, but `Space.set`
@@ -27,6 +17,8 @@ export class KeyNotFoundError extends Error {
  * single-key object that uses this marker so callers see the original shape.
  */
 const REMOTE_VALUE_WRAPPER_KEY = '__artemis_value__';
+
+export { KeyNotFoundError };
 
 /**
  * The Remote Storage Adapter provides the Space Class the ability to interact
@@ -58,25 +50,19 @@ export class RemoteStorage implements SpaceAdapterInterface {
     this.props = props;
   }
 
+  /**
+   * Whether a value goes to the server as the request body itself: a plain
+   * object, from this realm or another one (see isPlainObject()).
+   */
   private static isRecord(value: StorageValue): value is Record<string, unknown> {
-    if (
-      value === null ||
-      typeof value !== 'object' ||
-      Array.isArray(value) ||
-      (typeof FormData !== 'undefined' && value instanceof FormData)
-    ) {
-      return false;
-    }
-
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
+    return isPlainObject(value);
   }
 
   private static looksLikeWrapper(value: StorageValue): value is Record<string, unknown> {
     return (
-      RemoteStorage.isRecord(value) &&
-      Object.keys(value).length === 1 &&
-      Object.prototype.hasOwnProperty.call(value, REMOTE_VALUE_WRAPPER_KEY)
+      RemoteStorage.isRecord(value)
+      && Object.keys(value).length === 1
+      && Object.prototype.hasOwnProperty.call(value, REMOTE_VALUE_WRAPPER_KEY)
     );
   }
 
@@ -90,6 +76,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
     if (RemoteStorage.isRecord(value) && !RemoteStorage.looksLikeWrapper(value)) {
       return value;
     }
+
     return { [REMOTE_VALUE_WRAPPER_KEY]: value };
   }
 
@@ -97,6 +84,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
     if (RemoteStorage.looksLikeWrapper(value)) {
       return value[REMOTE_VALUE_WRAPPER_KEY] as StorageValue;
     }
+
     return value;
   }
 
@@ -114,7 +102,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
     }
 
     if (response.status === 404 && key !== undefined) {
-      throw new KeyNotFoundError(key);
+      throw new KeyNotFoundError(key, 'remote storage');
     }
 
     throw new RequestError(response);
@@ -132,6 +120,29 @@ export class RemoteStorage implements SpaceAdapterInterface {
   }
 
   /**
+   * Props for mutation requests (set/update). The wire protocol is JSON, so
+   * unless the user already configured a Content-Type header we default to
+   * `application/json`; otherwise Request would fall back to
+   * `application/x-www-form-urlencoded` and corrupt nested values.
+   *
+   * @returns The request props to use for the mutation
+   */
+  private mutationProps(): RequestOptions {
+    const headers = this.props.headers ?? {};
+
+    // Header names are case-insensitive; checking only 'Content-Type' /
+    // 'content-type' would add a duplicate JSON header alongside a user's
+    // differently-cased one (e.g. 'CONTENT-TYPE').
+    const hasContentType = Object.keys(headers).some((key) => key.toLowerCase() === 'content-type');
+
+    if (hasContentType) {
+      return this.props;
+    }
+
+    return { ...this.props, headers: { ...headers, 'Content-Type': 'application/json' } };
+  }
+
+  /**
    * Compute the full endpoint URL
    *
    * @returns The computed endpoint URL
@@ -140,6 +151,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
     if (this.store) {
       return normalizeUrl(this.baseEndpoint, `${this.store}/`);
     }
+
     return this.baseEndpoint.endsWith('/') ? this.baseEndpoint : `${this.baseEndpoint}/`;
   }
 
@@ -149,10 +161,25 @@ export class RemoteStorage implements SpaceAdapterInterface {
    * @param config - Configuration object to set up
    */
   configuration(config: RemoteStorageConfiguration): void {
-    if (config.name !== undefined) this.name = config.name;
-    if (config.version !== undefined) this.version = config.version;
-    if (config.store !== undefined) this.store = config.store;
-    if (config.endpoint !== undefined) this.baseEndpoint = config.endpoint;
+    if (config.name !== undefined) {
+      this.name = config.name;
+    }
+
+    if (config.version !== undefined) {
+      this.version = config.version;
+    }
+
+    if (config.store !== undefined) {
+      this.store = config.store;
+    }
+
+    if (config.endpoint !== undefined) {
+      this.baseEndpoint = config.endpoint;
+    }
+
+    if (config.props !== undefined) {
+      this.props = config.props;
+    }
 
     // Recalculate the endpoint after configuration changes
     this.endpoint = this.computeEndpoint();
@@ -172,29 +199,33 @@ export class RemoteStorage implements SpaceAdapterInterface {
   }
 
   /**
-   * Store a key-value pair. This function sends a POST request to the server
+   * Store a key-value pair. This function sends a POST request to the server.
+   * Like every adapter, it resolves with the value it stored, whatever the
+   * server answers (often nothing, or a status object), so the Space's
+   * create callbacks get the value too.
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and response
+   * @returns Promise with key and value
    */
   async set(key: string, value: StorageValue): Promise<KeyValueResult> {
     await this.open();
 
-    const response = await this.storage!.post(this.endpoint + key, RemoteStorage.toRequestData(value), this.props);
-    const json = await this.readJsonResponse(response, key);
+    const response = await this.storage!.post(this.endpoint + encodeURIComponent(key), RemoteStorage.toRequestData(value), this.mutationProps());
+    await this.readJsonResponse(response, key);
 
-    return { key, value: RemoteStorage.unwrapValue(json) };
+    return { key, value };
   }
 
   /**
    * Update a key-value pair. The update method will use Object.assign()
    * in the case of objects so no value is lost. This function sends a PUT
-   * request to the server.
+   * request to the server, and resolves with the merged value it stored,
+   * whatever the server answers.
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and response
+   * @returns Promise with key and the merged value
    */
   async update(key: string, value: StorageValue): Promise<KeyValueResult> {
     await this.open();
@@ -202,10 +233,10 @@ export class RemoteStorage implements SpaceAdapterInterface {
     try {
       const currentValue = await this.get(key);
       const merged = RemoteStorage.mergeValues(currentValue, value);
-      const response = await this.storage!.put(this.endpoint + key, RemoteStorage.toRequestData(merged), this.props);
-      const json = await this.readJsonResponse(response, key);
+      const response = await this.storage!.put(this.endpoint + encodeURIComponent(key), RemoteStorage.toRequestData(merged), this.mutationProps());
+      await this.readJsonResponse(response, key);
 
-      return { key, value: RemoteStorage.unwrapValue(json) };
+      return { key, value: merged };
     } catch (error) {
       if (error instanceof KeyNotFoundError) {
         return this.set(key, value);
@@ -224,16 +255,14 @@ export class RemoteStorage implements SpaceAdapterInterface {
   async get(key: string): Promise<StorageValue> {
     await this.open();
 
-    try {
-      const json = await this.storage!.json(this.endpoint + key, {}, this.props);
-      return RemoteStorage.unwrapValue(json as StorageValue);
-    } catch (error) {
-      if (error instanceof RequestError && error.status === 404) {
-        throw new KeyNotFoundError(key);
-      }
+    const response = await this.storage!.get(this.endpoint + encodeURIComponent(key), {}, this.props);
+    const json = await this.readJsonResponse(response, key);
 
-      throw error;
+    if (json === null) {
+      throw new KeyNotFoundError(key, 'remote storage');
     }
+
+    return RemoteStorage.unwrapValue(json);
   }
 
   /**
@@ -243,7 +272,8 @@ export class RemoteStorage implements SpaceAdapterInterface {
    */
   async getAll(): Promise<Record<string, StorageValue>> {
     await this.open();
-    const raw = await this.storage!.json<Record<string, StorageValue>>(this.endpoint, {}, this.props);
+    const response = await this.storage!.get(this.endpoint, {}, this.props);
+    const raw = await this.readJsonResponse(response);
 
     if (raw === null || typeof raw !== 'object') {
       return {};
@@ -270,7 +300,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
     if (keys.includes(key)) {
       return;
     } else {
-      throw new KeyNotFoundError(key);
+      throw new KeyNotFoundError(key, 'remote storage');
     }
   }
 
@@ -312,7 +342,10 @@ export class RemoteStorage implements SpaceAdapterInterface {
    */
   async keys(): Promise<string[]> {
     await this.open();
-    return this.storage!.json<string[]>(this.endpoint, { keys: true }, this.props);
+    const response = await this.storage!.get(this.endpoint, { keys: true }, this.props);
+    const json = await this.readJsonResponse(response);
+
+    return json === null ? [] : (json as string[]);
   }
 
   /**
@@ -324,7 +357,7 @@ export class RemoteStorage implements SpaceAdapterInterface {
    */
   async remove(key: string): Promise<StorageValue> {
     await this.open();
-    const response = await this.storage!.delete(this.endpoint + key, {}, this.props);
+    const response = await this.storage!.delete(this.endpoint + encodeURIComponent(key), {}, this.props);
     return RemoteStorage.unwrapValue(await this.readJsonResponse(response, key));
   }
 

@@ -4,8 +4,8 @@
  * ==============================
  */
 
-import { LocalStorage } from './LocalStorage';
-import type { LocalStorageConfiguration, UpgradeCallback } from './types';
+import { LocalStorage } from './LocalStorage.js';
+import type { LocalStorageConfiguration, UpgradeCallback } from './types.js';
 
 /**
  * The Session Storage Adapter provides the Space Class the ability to interact
@@ -27,7 +27,7 @@ export class SessionStorage extends LocalStorage {
    *
    * @param configuration - Configuration Object for the Adapter
    */
-  constructor({ name = '', version = '', store = '' }: LocalStorageConfiguration) {
+  constructor({ name = '', version = '', store = '' }: LocalStorageConfiguration = {}) {
     super({ name, version, store });
   }
 

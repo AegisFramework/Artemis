@@ -1,6 +1,8 @@
 # Artemis
 
-Artemis is a lightweight JavaScript/TypeScript library providing common utilities for web development including DOM manipulation, storage wrappers, HTTP requests, and platform detection.
+Artemis is a lightweight JavaScript/TypeScript library providing common utilities for web development including DOM manipulation, storage wrappers, HTTP requests, keyboard focus helpers, and platform detection.
+
+It has no dependencies, ships as an ES module and as a browser script, and includes its type definitions. It targets current browsers (the `browserslist` in package.json: over 0.5% of use, last 2 versions, not dead).
 
 ## Installation
 
@@ -233,9 +235,16 @@ storage.removeTransformation('timestamps');
 const config = storage.configuration();
 storage.configuration({ name: 'NewName' });
 
-// Rename the space (LocalStorage/SessionStorage only)
-await storage.rename('NewName');
+// Rename the space, moving its data to the new namespace
+// (LocalStorage/SessionStorage only)
+await storage.rename('RenamedApp');
+
+// How much room the data takes: { used, quota, source } in bytes, or null
+// when the adapter can't tell (see Usage below)
+const usage = await storage.usage();
 ```
+
+Every adapter answers the same way: `set()` and `update()` resolve with the value they stored (for `update()`, the merged value), which is also what the create and update callbacks receive. `update()` merges only when both the stored and the new value are plain objects (from any realm: an iframe's or a test runner's objects count), and replaces anything else.
 
 #### Adapters
 
@@ -272,6 +281,73 @@ new Space(SpaceAdapter.RemoteStorage, {
 });
 ```
 
+IndexedDB writes resolve once their transaction has committed, so a write the browser rolls back as it commits (a full disk) rejects instead of resolving.
+
+**MemoryStorage** - In memory, nothing persists: for tests, data that must not be kept, or a fallback where the browser blocks storage
+```javascript
+// Values are copied in and out like JSON (as LocalStorage keeps them)...
+new Space(SpaceAdapter.MemoryStorage, { name: 'App' });
+
+// ...or by structured cloning (as IndexedDB keeps them: Dates, Maps, Blobs)
+new Space(SpaceAdapter.MemoryStorage, { copy: 'structured-clone' });
+
+// Spaces given the same Map share it; a test can seed it and read it
+const records = new Map([['settings', { volume: 1 }]]);
+const space = new Space(SpaceAdapter.MemoryStorage, { records });
+```
+
+**Your own adapter** - Any class with the methods of `SpaceAdapterInterface` works, and gets the Space's callbacks and transformations for free
+```typescript
+import { KeyNotFoundError, Space } from '@aegis-framework/artemis';
+import type { SpaceAdapterInterface, SpaceConfiguration } from '@aegis-framework/artemis';
+
+class FileAdapter implements SpaceAdapterInterface {
+  name: string;
+  version: string;
+  store: string;
+
+  constructor({ name = '', version = '', store = '' }: SpaceConfiguration) {
+    this.name = name;
+    this.version = version;
+    this.store = store;
+  }
+
+  async get(key: string) {
+    const value = await readFromDisk(key);
+
+    if (value === undefined) {
+      throw new KeyNotFoundError(key); // what every adapter does for a missing key
+    }
+
+    return value;
+  }
+
+  // ...open, set, update, getAll, contains, upgrade, rename, key, keys,
+  // remove, clear, and optionally usage()
+}
+
+const space = new Space(FileAdapter, { name: 'App' });
+```
+
+#### Usage
+
+`usage()` measures where each adapter keeps its data, because the browser's own estimate leaves LocalStorage out:
+
+| Adapter | `used` | `quota` | `source` |
+|---------|--------|---------|----------|
+| LocalStorage, SessionStorage | The space's keys and values, 2 bytes per character | `NOMINAL_WEB_STORAGE_QUOTA` (5 MB) | `'web-storage'` |
+| IndexedDB | The browser's estimate for the whole site | The site's quota | `'estimate'` |
+| MemoryStorage | Its values as JSON | `null` | `'memory'` |
+| RemoteStorage | (resolves `null`) | | |
+
+```javascript
+const usage = await storage.usage();
+
+if (usage !== null && usage.quota !== null && usage.used / usage.quota > 0.8) {
+  showStorageWarning();
+}
+```
+
 #### Version Upgrades
 
 ```javascript
@@ -289,23 +365,45 @@ await storage.upgrade('1.0.0', '2.0.0', async (adapter) => {
 await storage.open(); // Upgrades run automatically
 ```
 
-#### Error Handling
+When `open()` finds data from an older version, it runs every upgrade declared between that version and this one, in order, even when none starts exactly at the stored version. LocalStorage keeps each version's keys apart (`App::1.0.0_config`) and brings the newest older version's keys into the new one:
+
+- a prerelease counts as older than its release, so `1.0.0-beta.2`'s data moves into `1.0.0`;
+- with no upgrade to run, keys move one at a time, so a nearly full storage can still move them;
+- if copying or an upgrade fails, the new version's keys are put back as they were and the old ones kept, so the next `open()` tries again.
+
+Version helpers:
 
 ```javascript
-import {
-  LocalStorageKeyNotFoundError,
-  IndexedDBKeyNotFoundError,
-  RemoteStorageKeyNotFoundError
-} from '@aegis-framework/artemis';
+import { compareVersions, versionToNumber } from '@aegis-framework/artemis';
+
+compareVersions('1.0.0-beta.2', '1.0.0');  // -1: a prerelease comes before its release
+['1.10.0', '1.2.0', '1.2.0-rc.1'].sort(compareVersions);  // ['1.2.0-rc.1', '1.2.0', '1.10.0']
+versionToNumber('1.2.3');                  // 1000200030000 (what IndexedDB versions use)
+```
+
+#### Error Handling
+
+A key that isn't stored rejects with `KeyNotFoundError`, in every adapter. Any other rejection means the storage itself failed (full, blocked, a server error) and says nothing about what it holds: don't write defaults over it.
+
+```javascript
+import { isKeyNotFoundError, KeyNotFoundError } from '@aegis-framework/artemis';
 
 try {
-  await storage.get('missing-key');
+  settings = await storage.get('settings');
 } catch (error) {
-  if (error instanceof LocalStorageKeyNotFoundError) {
-    console.log('Key not found in LocalStorage');
+  if (!isKeyNotFoundError(error)) {
+    throw error; // the storage failed
   }
+
+  settings = DEFAULT_SETTINGS; // nothing stored yet
 }
+
+// error instanceof KeyNotFoundError works too, and error.key names the key.
+// isKeyNotFoundError() also knows the error of another copy of Artemis or
+// of a custom adapter that names its error 'KeyNotFoundError'.
 ```
+
+`LocalStorageKeyNotFoundError`, `IndexedDBKeyNotFoundError` and `RemoteStorageKeyNotFoundError` are kept as names for the same class.
 
 ---
 
@@ -375,7 +473,8 @@ Request.serialize({ name: 'John', tags: ['a', 'b'] });
 // 'name=John&tags[]=a&tags[]=b'
 
 Request.serialize({ filter: { status: 'active' } });
-// 'filter[status]=active'
+// 'filter%5Bstatus%5D=active' — nested-object keys are percent-encoded,
+// while array suffixes (tags[]=a above) are appended literally
 ```
 
 #### Methods
@@ -388,8 +487,8 @@ Request.serialize({ filter: { status: 'active' } });
 | `patch(url, data, options?)` | PATCH request |
 | `delete(url, data?, options?)` | DELETE request (data as query params) |
 | `head(url, data?, options?)` | HEAD request (data as query params) |
-| `json<T>(url, data?, options?)` | GET and parse JSON response |
-| `postJson<T>(url, data, options?)` | POST with JSON body, parse JSON response |
+| `json<T>(url, data?, options?)` | GET and parse JSON response (`null` on 204/205 or empty body) |
+| `postJson<T>(url, data, options?)` | POST with JSON body, parse JSON response (`null` on 204/205 or empty body) |
 | `blob(url, data?, options?)` | GET and return as Blob |
 | `text(url, data?, options?)` | GET and return as text |
 | `arrayBuffer(url, data?, options?)` | GET and return as ArrayBuffer |
@@ -503,6 +602,16 @@ Platform.cordova;        // true if Cordova/PhoneGap
 
 // Feature support
 Platform.serviceWorkers; // true if service workers available (requires secure context)
+
+// Hear when a preference changes; each returns a function that stops listening
+const stop = Platform.onReducedMotionChange((reduced) => {
+  particles.paused = reduced;
+});
+
+Platform.onDarkModeChange((dark) => applyTheme(dark ? 'dark' : 'light'));
+Platform.onOrientationChange((orientation) => layout(orientation));
+
+stop();
 ```
 
 ---
@@ -563,6 +672,8 @@ const content = await FileSystem.readRemote('https://example.com/file.txt', 'tex
 const newFile = FileSystem.create('data.json', JSON.stringify(data), 'application/json');
 FileSystem.download(newFile);
 FileSystem.download(blob, 'custom-name.txt');
+// The file's object URL is revoked 40 seconds later, once any browser has
+// started the download.
 
 // File type checks
 FileSystem.isImage('photo.jpg');   // true (jpg, jpeg, png, gif, svg, webp, avif, bmp, ico, tiff, heic)
@@ -601,6 +712,10 @@ const debouncedSearch = Util.debounce((query) => {
 }, 300);
 
 input.addEventListener('input', (e) => debouncedSearch(e.target.value));
+
+debouncedSearch.pending;  // true while a call is scheduled
+debouncedSearch.flush();  // make the scheduled call now
+debouncedSearch.cancel(); // drop it (a component going away)
 
 // Throttle (limit call frequency, leading edge only)
 const throttledScroll = Util.throttle(() => {
@@ -682,10 +797,72 @@ if (Debug.isEnabled(DebugLevel.DEBUG)) {
   Debug.log(JSON.stringify(largeObject));
 }
 
+// Tell a level set to NONE from the default (also NONE)
+Debug.levelChosen;  // true once level() or setLevel() was called
+
+// Hear every level set (also to the level it already was)
+const stopListening = Debug.onLevelSet((level, previous) => {
+  console.log(`Debug level ${previous} → ${level}`);
+});
+
+// Warn once per id (WARNING+), for deprecations that would repeat
+Debug.warnOnce('options.legacyName', 'legacyName is deprecated: use name.');
+
+// Back to the page's default, for tests
+Debug.reset();
+
+// The level is shared by every copy of Artemis on the page, and the methods
+// work without `this`: promise.catch(Debug.error)
+
 // Format strings (no level check, pure utility)
 const msg = Debug.format('User %s has %d items: %j', 'Alice', 3, ['a', 'b']);
 // 'User Alice has 3 items: ["a","b"]'
 // Supports: %s (string), %d/%i (integer), %o/%O (JSON), %j (JSON), %c (ignored), %% (literal %)
+```
+
+---
+
+### Focus
+
+Keyboard focus helpers: a focus trap for dialogs and other modal layers, and a focus ring shown only to people using the keyboard.
+
+```javascript
+import { Focus } from '@aegis-framework/artemis';
+
+// Hold the focus inside a dialog while it's open
+const trap = Focus.trap(dialog, {
+  initialFocus: () => dialog.querySelector('.cancel'), // default: the first focusable element
+});
+
+trap.activate();     // remembers the focus, moves it in, holds it there
+trap.isTopmost();    // true: the newest active trap is the one that holds the focus
+trap.active;         // true
+trap.deactivate();   // lets go, and gives the focus back to where it was
+
+Focus.releaseAllTraps(); // for tests and teardown
+```
+
+While a trap is active, Tab and Shift+Tab wrap inside the container, focus that leaves it is pulled back, and a container with nothing to tab to takes the focus itself. Only the newest active trap holds the focus, so an alert over a dialog doesn't fight it; when the alert's trap deactivates, the dialog's takes over again.
+
+```javascript
+// Follow whether the person uses the keyboard (start early, when the page loads)
+Focus.trackInput();
+Focus.usingKeyboard;          // their latest input was a key press
+
+// Move the focus to something new on screen, showing the focus ring only to
+// keyboard users (Chromium shows it after a mouse click too)
+Focus.moveTo(menu.querySelector('button'));
+
+// Leave a key to the control it was pressed on: typing in a field, or Space
+// and Enter on a control reached with the keyboard (not one a click focused)
+document.addEventListener('keydown', (event) => {
+  if (event.key === ' ' && !Focus.controlOwnsKey(event)) {
+    event.preventDefault();
+    player.togglePause();
+  }
+});
+
+Focus.stopTrackingInput();
 ```
 
 ---
@@ -751,12 +928,11 @@ import {
 
   // Storage
   Space, SpaceAdapter,
-  LocalStorage, SessionStorage, IndexedDB, RemoteStorage,
+  LocalStorage, SessionStorage, IndexedDB, RemoteStorage, MemoryStorage,
+  compareVersions, versionToNumber, NOMINAL_WEB_STORAGE_QUOTA,
 
   // Storage errors
-  LocalStorageKeyNotFoundError,
-  IndexedDBKeyNotFoundError,
-  RemoteStorageKeyNotFoundError,
+  KeyNotFoundError, isKeyNotFoundError,
 
   // HTTP
   Request, RequestError, RequestTimeoutError,
@@ -764,6 +940,7 @@ import {
   // Utilities
   Platform, Text, FileSystem, Form, Util,
   Debug, DebugLevel,
+  Focus,
   Preload
 } from '@aegis-framework/artemis';
 
@@ -776,7 +953,15 @@ import type {
   // Storage types
   SpaceConfiguration, StorageValue, KeyValueResult,
   UpgradeCallback, SpaceAdapterType, SpaceAdapterConstructor,
-  SpaceCallback, Transformation, TransformationFunction,
+  SpaceAdapterInterface, SpaceCallback, Transformation, TransformationFunction,
+  StorageUsage, StorageUsageSource,
+  MemoryStorageConfiguration, MemoryStorageCopy,
+
+  // Focus types
+  FocusTrap, FocusTrapOptions,
+
+  // Debug types
+  DebugLevelListener,
 
   // Request types
   RequestData, RequestOptions,
@@ -794,9 +979,26 @@ import type {
   CapitalizeOptions,
 
   // Util types
-  Callable
+  Callable, DebouncedFunction
 } from '@aegis-framework/artemis';
 ```
+
+The declarations resolve under every `moduleResolution` setting, `NodeNext` included.
+
+## Development
+
+```bash
+bun install
+bun run test            # the unit tests (Bun, with happy-dom and fake-indexeddb)
+bun run lint            # ESLint, with the house formatting (@aegis-framework/eslint-config)
+bun run check           # type-check
+bun run build           # lint, check, then dist/: the ES module, the browser script and the types
+bun run check:package   # publint and arethetypeswrong on the packed package
+```
+
+`test/index.html` is a page that runs Artemis in a real browser: build, then serve the repository (`bunx http-server .`) and open `/test/`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are made and released.
 
 ## License
 

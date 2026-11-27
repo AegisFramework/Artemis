@@ -1,5 +1,4 @@
-/* global require */
-const { Text, Util, Debug, DebugLevel } = require('./../dist/artemis.js');
+import { Debug, DebugLevel, Text, Util } from './../dist/artemis.js';
 
 // Enable debug logging
 Debug.setLevel(DebugLevel.DEBUG);
@@ -20,11 +19,11 @@ Debug.log('uuid:', Util.uuid());
 Debug.log('uuid:', Util.uuid());
 
 // Test callAsync
-Util.callAsync(() => 'sync result', null).then(result => {
+Util.callAsync(() => 'sync result', null).then((result) => {
   Debug.log('callAsync (sync):', result);
 });
 
-Util.callAsync(async () => 'async result', null).then(result => {
+Util.callAsync(async () => 'async result', null).then((result) => {
   Debug.log('callAsync (async):', result);
 });
 
@@ -39,6 +38,7 @@ Debug.info('This is an info message');
 Debug.warning('This is a warning message');
 
 Debug.time('Timer test');
+
 setTimeout(() => {
   Debug.timeEnd('Timer test');
 }, 50);
@@ -50,7 +50,7 @@ Debug.log('Count should be 3');
 
 Debug.table([
   { name: 'Alice', age: 25 },
-  { name: 'Bob', age: 30 }
+  { name: 'Bob', age: 30 },
 ]);
 Debug.groupEnd();
 

@@ -4,12 +4,13 @@
  * ==============================
  */
 
+/** How `Text.capitalize()` treats the rest of each word. */
 export interface CapitalizeOptions {
-  preserveCase?: boolean; // Wether to preserve the case of letters after the first character
+  preserveCase?: boolean; // Whether to preserve the case of letters after the first character
 }
 
+/** Text transformations: capitalizing, slugs, truncating, and parts of a string. */
 export class Text {
-
   /**
    * Capitalize the first letter of each word.
    *
@@ -20,10 +21,12 @@ export class Text {
   static capitalize(text: string, options: CapitalizeOptions = {}): string {
     const { preserveCase = false } = options;
 
-    return text.replace(/\w\S*/g, (word) => {
-      const firstChar = word.charAt(0).toUpperCase();
-      const rest = preserveCase ? word.substring(1) : word.substring(1).toLowerCase();
-      return firstChar + rest;
+    return text.replace(/\p{L}\S*/gu, (word) => {
+      // Destructure by code point: charAt(0)/substring(1) would split an
+      // astral letter's surrogate pair (e.g. '𐐨' would never uppercase).
+      const [firstChar = '', ...restChars] = word;
+      const rest = preserveCase ? restChars.join('') : restChars.join('').toLowerCase();
+      return firstChar.toUpperCase() + rest;
     });
   }
 
@@ -76,14 +79,15 @@ export class Text {
    */
   static friendly(text: string): string {
     return text
-      .toString()                     // Ensure it's a string
-      .normalize('NFD')               // Split accents from letters (e.g. é -> e + ´)
+      .toString() // Ensure it's a string
+      .normalize('NFD') // Split accents from letters (e.g. é -> e + ´)
       .replace(/[\u0300-\u036f]/g, '') // Remove the separated accents
-      .toLowerCase()                  // Standardize to lowercase
-      .trim()                         // Remove leading/trailing whitespace
-      .replace(/\s+/g, '-')           // Replace spaces with -
-      .replace(/[^\w-]+/g, '')        // Remove all non-word chars (except -)
-      .replace(/--+/g, '-');          // Replace multiple - with single -
+      .toLowerCase() // Standardize to lowercase
+      .trim() // Remove leading/trailing whitespace
+      .replace(/\s+/g, '-') // Replace spaces with -
+      .replace(/[^\w-]+/g, '') // Remove all non-word chars (except -)
+      .replace(/--+/g, '-') // Replace multiple - with single -
+      .replace(/^-+|-+$/g, ''); // Remove leading/trailing -
   }
 
   /**
@@ -94,15 +98,23 @@ export class Text {
    * @param ellipsis - Ellipsis string to append (default: '...')
    */
   static truncate(text: string, maxLength: number, ellipsis: string = '...'): string {
-    if (text.length <= maxLength) {
+    if (maxLength < 0) {
+      return '';
+    }
+
+    // Slice by code points (not UTF-16 units) so surrogate pairs are never split
+    const characters = Array.from(text);
+    const ellipsisCharacters = Array.from(ellipsis);
+
+    if (characters.length <= maxLength) {
       return text;
     }
 
-    if (maxLength <= ellipsis.length) {
-      return ellipsis.slice(0, maxLength);
+    if (maxLength <= ellipsisCharacters.length) {
+      return ellipsisCharacters.slice(0, maxLength).join('');
     }
 
-    return text.slice(0, maxLength - ellipsis.length).trimEnd() + ellipsis;
+    return characters.slice(0, maxLength - ellipsisCharacters.length).join('').trimEnd() + ellipsis;
   }
 
   /**

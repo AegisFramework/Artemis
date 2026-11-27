@@ -4,29 +4,31 @@
  * ==============================
  */
 
-import { LocalStorage } from './SpaceAdapter/LocalStorage';
-import { SessionStorage } from './SpaceAdapter/SessionStorage';
-import { IndexedDB } from './SpaceAdapter/IndexedDB';
-import { RemoteStorage } from './SpaceAdapter/RemoteStorage';
-import type { SpaceConfiguration, StorageValue, KeyValueResult, UpgradeCallback, SpaceAdapterInterface } from './SpaceAdapter/types';
-import { cloneValue } from './SpaceAdapter/types';
+import { IndexedDB } from './SpaceAdapter/IndexedDB.js';
+import { LocalStorage } from './SpaceAdapter/LocalStorage.js';
+import { MemoryStorage } from './SpaceAdapter/MemoryStorage.js';
+import type { MemoryStorageConfiguration } from './SpaceAdapter/MemoryStorage.js';
+import { RemoteStorage } from './SpaceAdapter/RemoteStorage.js';
+import { SessionStorage } from './SpaceAdapter/SessionStorage.js';
+import { cloneValue } from './SpaceAdapter/types.js';
+import type { IndexedDBConfiguration, KeyValueResult, RemoteStorageConfiguration, SpaceAdapterConstructor, SpaceAdapterInterface, SpaceConfiguration, StorageUsage, StorageValue, UpgradeCallback } from './SpaceAdapter/types.js';
 
 /**
  * List of Adapters Available
  */
+// eslint-disable-next-line house/constants-at-the-top -- a public name, kept as it is
 export const SpaceAdapter = {
   LocalStorage,
   SessionStorage,
   IndexedDB,
-  RemoteStorage
+  RemoteStorage,
+  MemoryStorage,
 };
 
 /**
  * Space adapter type (any of the available adapters)
  */
 export type SpaceAdapterType = SpaceAdapterInterface;
-
-export type SpaceAdapterConstructor = typeof LocalStorage | typeof SessionStorage | typeof IndexedDB | typeof RemoteStorage;
 
 /**
  * Callback function type for space events
@@ -55,11 +57,13 @@ export interface Transformation {
 export class Space {
   private _configuration: SpaceConfiguration;
   public adapter: SpaceAdapterType;
+
   public callbacks: {
     create: SpaceCallback[];
     update: SpaceCallback[];
     delete: SpaceCallback[];
   };
+
   public transformations: Record<string, Transformation>;
 
   /**
@@ -69,7 +73,7 @@ export class Space {
    * @param adapter - Space Adapter to use
    * @param configuration - Configuration object for the space
    */
-  constructor(adapter: SpaceAdapterConstructor = SpaceAdapter.LocalStorage, configuration: SpaceConfiguration = {}) {
+  constructor(adapter: SpaceAdapterConstructor = SpaceAdapter.LocalStorage, configuration: SpaceConfiguration | IndexedDBConfiguration | RemoteStorageConfiguration | MemoryStorageConfiguration = {}) {
     // Assign the provided configuration to the default one
     this._configuration = { name: '', version: '', store: '', ...configuration };
 
@@ -80,7 +84,7 @@ export class Space {
     this.callbacks = {
       create: [],
       update: [],
-      delete: []
+      delete: [],
     };
 
     // A transformation is an object that can contain set and get functions
@@ -97,9 +101,11 @@ export class Space {
   configuration(object: SpaceConfiguration | null = null): SpaceConfiguration | undefined {
     if (object !== null) {
       this._configuration = { ...this._configuration, ...object };
+
       if (this.adapter.configuration) {
         this.adapter.configuration(object);
       }
+
       return undefined;
     } else {
       return this._configuration;
@@ -124,12 +130,18 @@ export class Space {
    * @returns The transformed value
    */
   private applySetTransformations(key: string, value: StorageValue): StorageValue {
+    if (Object.keys(this.transformations).length === 0) {
+      return value;
+    }
+
     let transformedValue = cloneValue(value);
+
     for (const transformation of Object.values(this.transformations)) {
       if (typeof transformation.set === 'function') {
         transformedValue = transformation.set(key, transformedValue);
       }
     }
+
     return transformedValue;
   }
 
@@ -142,11 +154,13 @@ export class Space {
    */
   private applyGetTransformations(key: string, value: StorageValue): StorageValue {
     let transformedValue = value;
+
     for (const transformation of Object.values(this.transformations)) {
       if (typeof transformation.get === 'function') {
         transformedValue = transformation.get(key, transformedValue);
       }
     }
+
     return transformedValue;
   }
 
@@ -160,9 +174,15 @@ export class Space {
   async set(key: string, value: StorageValue): Promise<KeyValueResult> {
     const transformedValue = this.applySetTransformations(key, value);
     const result = await this.adapter.set(key, transformedValue);
+
     for (const callback of this.callbacks.create) {
-      callback.call(null, result.key, result.value);
+      try {
+        callback.call(null, result.key, result.value);
+      } catch (error) {
+        console.error(error);
+      }
     }
+
     return result;
   }
 
@@ -177,9 +197,15 @@ export class Space {
   async update(key: string, value: StorageValue): Promise<KeyValueResult> {
     const transformedValue = this.applySetTransformations(key, value);
     const result = await this.adapter.update(key, transformedValue);
+
     for (const callback of this.callbacks.update) {
-      callback.call(null, result.key, result.value);
+      try {
+        callback.call(null, result.key, result.value);
+      } catch (error) {
+        console.error(error);
+      }
     }
+
     return result;
   }
 
@@ -219,9 +245,11 @@ export class Space {
   async each(callback: (key: string, value: StorageValue) => unknown): Promise<unknown[]> {
     const values = await this.getAll();
     const promises: unknown[] = [];
+
     for (const [key, value] of Object.entries(values)) {
       promises.push(callback.call(this, key, value));
     }
+
     return Promise.all(promises);
   }
 
@@ -254,8 +282,9 @@ export class Space {
    * @param name - New name to be used
    * @returns Promise for the rename operation
    */
-  rename(name: string): Promise<void> {
-    return this.adapter.rename(name);
+  async rename(name: string): Promise<void> {
+    await this.adapter.rename(name);
+    this._configuration.name = name;
   }
 
   /**
@@ -333,9 +362,14 @@ export class Space {
    */
   async remove(key: string): Promise<void> {
     const value = await this.adapter.remove(key);
+
     // Run the callback for deletions
     for (const callback of this.callbacks.delete) {
-      callback.call(null, key, value);
+      try {
+        callback.call(null, key, value);
+      } catch (error) {
+        console.error(error);
+      }
     }
   }
 
@@ -347,11 +381,45 @@ export class Space {
   clear(): Promise<void> {
     return this.adapter.clear();
   }
+
+  /**
+   * How much room the space's data takes, and how much it may take, as its
+   * adapter measures it (see `StorageUsage`). Resolves null when the adapter
+   * can't tell: RemoteStorage, or a browser without a storage estimate.
+   *
+   * @returns Promise resolving to the usage, or null
+   *
+   * @example
+   * const usage = await space.usage();
+   *
+   * if (usage !== null && usage.quota !== null && usage.used / usage.quota > 0.8) {
+   *   showStorageWarning();
+   * }
+   */
+  async usage(): Promise<StorageUsage | null> {
+    if (typeof this.adapter.usage !== 'function') {
+      return null;
+    }
+
+    return this.adapter.usage();
+  }
 }
 
 // Re-export adapter types
-export { LocalStorage, KeyNotFoundError as LocalStorageKeyNotFoundError } from './SpaceAdapter/LocalStorage';
-export { SessionStorage } from './SpaceAdapter/SessionStorage';
-export { IndexedDB, KeyNotFoundError as IndexedDBKeyNotFoundError } from './SpaceAdapter/IndexedDB';
-export { RemoteStorage, KeyNotFoundError as RemoteStorageKeyNotFoundError } from './SpaceAdapter/RemoteStorage';
-export type { SpaceConfiguration, StorageValue, KeyValueResult, UpgradeCallback } from './SpaceAdapter/types';
+export { LocalStorage } from './SpaceAdapter/LocalStorage.js';
+export { SessionStorage } from './SpaceAdapter/SessionStorage.js';
+export { IndexedDB } from './SpaceAdapter/IndexedDB.js';
+export { RemoteStorage } from './SpaceAdapter/RemoteStorage.js';
+export { MemoryStorage } from './SpaceAdapter/MemoryStorage.js';
+export type { MemoryStorageConfiguration, MemoryStorageCopy } from './SpaceAdapter/MemoryStorage.js';
+export { compareVersions, isKeyNotFoundError, KeyNotFoundError, NOMINAL_WEB_STORAGE_QUOTA, versionToNumber } from './SpaceAdapter/types.js';
+
+/**
+ * The names each adapter's error had before they shared one class. They are
+ * all `KeyNotFoundError` now, so `instanceof` with any of them is true for a
+ * missing key in any adapter.
+ *
+ * Kept for code written before: prefer `KeyNotFoundError`, or `isKeyNotFoundError()`.
+ */
+export { KeyNotFoundError as LocalStorageKeyNotFoundError, KeyNotFoundError as IndexedDBKeyNotFoundError, KeyNotFoundError as RemoteStorageKeyNotFoundError } from './SpaceAdapter/types.js';
+export type { SpaceConfiguration, LocalStorageConfiguration, IndexedDBConfiguration, RemoteStorageConfiguration, StorageValue, KeyValueResult, UpgradeCallback, SpaceAdapterInterface, SpaceAdapterConstructor, StorageUsage, StorageUsageSource } from './SpaceAdapter/types.js';

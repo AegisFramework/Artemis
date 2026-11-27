@@ -1,0 +1,27 @@
+# Lint, type-check, test, build and check the package on every push and
+# pull request.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - run: bun install --frozen-lockfile
+
+      # The build lints and type-checks first.
+      - run: bun run test
+      - run: bun run build
+      - run: bun run check:package

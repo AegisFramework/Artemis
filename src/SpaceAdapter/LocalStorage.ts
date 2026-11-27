@@ -4,18 +4,16 @@
  * ==============================
  */
 
-import type { LocalStorageConfiguration, StorageValue, KeyValueResult, UpgradeCallback, SpaceAdapterInterface } from './types';
-import { versionToNumber } from './types';
+import { compareVersions, isPlainObject, KeyNotFoundError, NOMINAL_WEB_STORAGE_QUOTA, upgradesBetween, versionToNumber } from './types.js';
+import type { KeyValueResult, LocalStorageConfiguration, SpaceAdapterInterface, StorageUsage, StorageValue, UpgradeCallback } from './types.js';
+
+export { KeyNotFoundError };
 
 /**
- * Error thrown when a key is not found in storage
+ * A version a namespace can belong to: numbers separated by dots, with an
+ * optional prerelease tag and build metadata (`1.2.0`, `2.0.0-beta.1`).
  */
-export class KeyNotFoundError extends Error {
-  constructor(key: string) {
-    super(`Key "${key}" not found in storage`);
-    this.name = 'KeyNotFoundError';
-  }
-}
+const VERSION_PATTERN = /^\d+(\.\d+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 
 /**
  * The Local Storage Adapter provides the Space Class the ability to interact
@@ -38,7 +36,7 @@ export class LocalStorage implements SpaceAdapterInterface {
    *
    * @param configuration - Configuration Object for the Adapter
    */
-  constructor({ name = '', version = '', store = '' }: LocalStorageConfiguration) {
+  constructor({ name = '', version = '', store = '' }: LocalStorageConfiguration = {}) {
     this.name = name;
     this.version = version;
     this.store = store;
@@ -66,17 +64,90 @@ export class LocalStorage implements SpaceAdapterInterface {
   }
 
   /**
+   * The start of this space's keys without the version (`Name::Store::`),
+   * which every version's namespace shares.
+   */
+  private versionlessId(): string {
+    if (this.store !== '') {
+      return `${this.name}::${this.store}::`;
+    }
+
+    return `${this.name}::`;
+  }
+
+  /**
+   * The newest version older than this one that has keys stored, if any:
+   * the namespace open() moves into this version's. A version's prerelease
+   * is older than the version itself (`1.0.0-beta.2` moves into `1.0.0`),
+   * and the unversioned namespace (`Name::_`) is older than any version.
+   * Anything else that shares the prefix (`Name::settings_x`) is not a
+   * version of this space.
+   */
+  private previousVersion(versionless: string): string | undefined {
+    const storedVersions = new Set<string>();
+
+    for (const key of Object.keys(window.localStorage)) {
+      if (key.indexOf(versionless) !== 0) {
+        continue;
+      }
+
+      const [segment] = key.slice(versionless.length).split('_');
+
+      if (segment.indexOf('::') === -1 && (segment === '' || VERSION_PATTERN.test(segment))) {
+        storedVersions.add(segment);
+      }
+    }
+
+    return Array.from(storedVersions)
+      .filter((storedVersion) => compareVersions(storedVersion, this.version) < 0)
+      .sort(compareVersions)
+      .pop();
+  }
+
+  /**
+   * Put this version's namespace back the way a snapshot of it was: keys it
+   * didn't have are removed. Best effort: a key that can't be written back
+   * doesn't stop the others.
+   */
+  private restoreNamespace(snapshot: Map<string, string | null>): void {
+    const keys = new Set([
+      ...snapshot.keys(),
+      ...Object.keys(window.localStorage).filter((key) => key.indexOf(this.id) === 0),
+    ]);
+
+    for (const key of keys) {
+      try {
+        const previous = snapshot.get(key) ?? null;
+
+        if (previous === null) {
+          window.localStorage.removeItem(key);
+        } else {
+          window.localStorage.setItem(key, previous);
+        }
+      } catch {
+        // Keep restoring the rest.
+      }
+    }
+  }
+
+  /**
    * Modify the configuration
    *
    * @param config - Configuration object to set up
    */
   configuration(config: LocalStorageConfiguration): void {
-    if (config.name !== undefined) this.name = config.name;
+    if (config.name !== undefined) {
+      this.name = config.name;
+    }
+
     if (config.version !== undefined) {
       this.version = config.version;
       this.numericVersion = versionToNumber(config.version);
     }
-    if (config.store !== undefined) this.store = config.store;
+
+    if (config.store !== undefined) {
+      this.store = config.store;
+    }
 
     // Recalculate the ID after configuration changes
     this.id = this.computeId();
@@ -85,11 +156,21 @@ export class LocalStorage implements SpaceAdapterInterface {
   /**
    * Open the Storage Object.
    *
-   * If the space is versioned and an older version exists, this method copies
-   * the previous version's keys into the new version's namespace and runs any
-   * declared upgrade callbacks. If an upgrade callback rejects, a best-effort
-   * rollback restores the target namespace to its pre-upgrade snapshot and the
-   * old-version keys are kept so the next open can retry.
+   * A versioned space keeps its keys under its version (`Name::1.0.0_key`).
+   * When an older version has keys stored, open() brings the newest of
+   * them into this version's namespace and runs the upgrade callbacks
+   * declared between the two versions (every one of them, even when none
+   * starts exactly at the stored version). A prerelease counts as older
+   * than its release (`1.0.0-beta.2` moves into `1.0.0`), and the
+   * unversioned namespace of the same name as older than any version.
+   *
+   * - With no upgrade to run, the keys are moved one at a time, so a nearly
+   *   full storage can still move them; a failure partway leaves each key
+   *   in one namespace or the other, and the next open() moves the rest.
+   * - With upgrades, they run on a copy of the old keys. If copying or an
+   *   upgrade fails, this version's namespace is put back the way it was,
+   *   the old keys are kept, and open() rejects; the next open() tries
+   *   again.
    *
    * Caveats:
    * - Rollback is best-effort, not transactional. localStorage has no atomic
@@ -97,6 +178,8 @@ export class LocalStorage implements SpaceAdapterInterface {
    *   can leave the snapshot partially restored.
    * - Concurrent writes from another tab to the target namespace between the
    *   snapshot and a rollback will be clobbered by the restore.
+   * - Data stored by a newer version (after a rollback of a deploy) is left
+   *   where it is: an older version can't know how to read it.
    *
    * @returns Promise resolving to this adapter
    */
@@ -113,127 +196,81 @@ export class LocalStorage implements SpaceAdapterInterface {
 
     // Start opening
     this._openPromise = (async () => {
-      let upgradesToApply: string[] = [];
-      const migratedPreviousKeys: string[] = [];
-      let targetSnapshot: Map<string, string | null> | null = null;
-
-      // Check if this space is versioned
-      if (this.version !== '') {
-        // Get the versionless part of the ID
-        let versionless = '';
-        if (this.name !== '' && this.version !== '' && this.store !== '') {
-          versionless = `${this.name}::${this.store}::`;
-        } else if (this.name !== '' && this.version !== '') {
-          versionless = `${this.name}::`;
-        }
-
-        // Get all the currently stored keys that contain the versionless ID
-        const storedVersions = Array.from(new Set(
-          Object.keys(window.localStorage).filter((key) => {
-            return key.indexOf(versionless) === 0;
-          }).map((key) => {
-            return key.replace(versionless, '').split('_')[0];
-          }).filter((key) => {
-            return key.indexOf('::') === -1;
-          })
-        )).sort((a, b) => versionToNumber(a) - versionToNumber(b));
-
-        if (storedVersions.length > 0) {
-          const oldVersion = storedVersions.filter((storedVersion) => {
-            return versionToNumber(storedVersion) < this.numericVersion;
-          }).pop();
-
-          if (!oldVersion) {
-            this.storage = window.localStorage;
-            return this;
-          }
-
-          const oldVersionNumeric = versionToNumber(oldVersion);
-
-          if (oldVersionNumeric < this.numericVersion) {
-            const availableUpgrades = Object.keys(this.upgrades).sort((a, b) => {
-              const [aOld] = a.split('::').map(Number);
-              const [bOld] = b.split('::').map(Number);
-              return aOld - bOld;
-            });
-
-            const startFrom = availableUpgrades.findIndex((u) => {
-              const [old] = u.split('::');
-              return parseInt(old) === oldVersionNumeric;
-            });
-
-            if (startFrom > -1) {
-              upgradesToApply = availableUpgrades.slice(startFrom).filter((u) => {
-                const [old, next] = u.split('::');
-                return parseInt(old) < this.numericVersion && parseInt(next) <= this.numericVersion;
-              });
-            }
-
-            // Get the previous ID using the old version
-            let previousId = `${this.name}::${oldVersion}_`;
-
-            if (this.name !== '' && this.version !== '' && this.store !== '') {
-              previousId = `${this.name}::${this.store}::${oldVersion}_`;
-            } else if (this.name !== '' && this.version !== '') {
-              previousId = `${this.name}::${oldVersion}_`;
-            }
-
-            // Get all keys from the previous version
-            const keys = Object.keys(window.localStorage).filter((key) => {
-              return key.indexOf(previousId) === 0;
-            }).map((key) => {
-              return key.replace(previousId, '');
-            });
-
-            targetSnapshot = new Map();
-            Object.keys(window.localStorage).filter((key) => {
-              return key.indexOf(this.id) === 0;
-            }).forEach((key) => {
-              targetSnapshot!.set(key, window.localStorage.getItem(key));
-            });
-
-            for (const key of keys) {
-              const previousKey = `${previousId}${key}`;
-              const previous = window.localStorage.getItem(previousKey);
-              if (previous !== null) {
-                window.localStorage.setItem(this.id + key, previous);
-                migratedPreviousKeys.push(previousKey);
-              }
-            }
-          }
-        }
+      // Without a name, the space is the whole storage: there's no version
+      // namespace to move from.
+      if (this.version === '' || this.name === '') {
+        this.storage = window.localStorage;
+        return this;
       }
 
-      this.storage = window.localStorage;
+      const versionless = this.versionlessId();
+      const oldVersion = this.previousVersion(versionless);
+
+      if (oldVersion === undefined) {
+        this.storage = window.localStorage;
+        return this;
+      }
+
+      const upgradesToApply = upgradesBetween(this.upgrades, versionToNumber(oldVersion), this.numericVersion);
+      const previousId = `${versionless}${oldVersion}_`;
+
+      // Every key of the previous version, with its namespace.
+      const previousKeys = Object.keys(window.localStorage).filter((key) => {
+        return key.indexOf(previousId) === 0;
+      });
+
+      if (upgradesToApply.length === 0) {
+        // Nothing to transform, so nothing to roll back: move the keys one
+        // at a time. That needs room for one key, never for the whole
+        // namespace twice, so a nearly full storage can still move. A
+        // failure partway leaves each key in one namespace or the other,
+        // and the next open() moves the rest.
+        for (const previousKey of previousKeys) {
+          const previous = window.localStorage.getItem(previousKey);
+
+          if (previous !== null) {
+            window.localStorage.setItem(this.id + previousKey.slice(previousId.length), previous);
+          }
+
+          window.localStorage.removeItem(previousKey);
+        }
+
+        this.storage = window.localStorage;
+        return this;
+      }
+
+      // The upgrades transform a copy of the previous version's keys. If
+      // copying or any upgrade fails, the target namespace is put back as
+      // it was and the previous version is kept, so the next open() can
+      // try again.
+      const targetSnapshot = new Map<string, string | null>();
+
+      Object.keys(window.localStorage).filter((key) => {
+        return key.indexOf(this.id) === 0;
+      }).forEach((key) => {
+        targetSnapshot.set(key, window.localStorage.getItem(key));
+      });
 
       try {
-        // Apply upgrades against the copied target version. If any upgrade fails,
-        // preserve the previous version and roll back copied target keys.
+        for (const previousKey of previousKeys) {
+          const previous = window.localStorage.getItem(previousKey);
+
+          if (previous !== null) {
+            window.localStorage.setItem(this.id + previousKey.slice(previousId.length), previous);
+          }
+        }
+
+        this.storage = window.localStorage;
+
         for (const upgradeKey of upgradesToApply) {
           await this.upgrades[upgradeKey].call(this, this);
         }
 
-        for (const key of migratedPreviousKeys) {
-          window.localStorage.removeItem(key);
+        for (const previousKey of previousKeys) {
+          window.localStorage.removeItem(previousKey);
         }
       } catch (error) {
-        if (targetSnapshot) {
-          Object.keys(window.localStorage).filter((key) => {
-            return key.indexOf(this.id) === 0;
-          }).forEach((key) => {
-            if (targetSnapshot!.has(key)) {
-              const previous = targetSnapshot!.get(key) ?? null;
-              if (previous === null) {
-                window.localStorage.removeItem(key);
-              } else {
-                window.localStorage.setItem(key, previous);
-              }
-            } else {
-              window.localStorage.removeItem(key);
-            }
-          });
-        }
-
+        this.restoreNamespace(targetSnapshot);
         this.storage = undefined;
         throw error;
       }
@@ -262,8 +299,9 @@ export class LocalStorage implements SpaceAdapterInterface {
   }
 
   /**
-   * Update a key-value pair. The update method will use Object.assign()
-   * in the case of objects so no value is lost.
+   * Update a key-value pair. When both the stored and the new value are plain
+   * objects, they are merged so no property is lost; any other value type is
+   * overwritten. If the key does not exist, the value is created.
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
@@ -273,16 +311,18 @@ export class LocalStorage implements SpaceAdapterInterface {
     try {
       const currentValue = await this.get(key);
 
-      if (typeof currentValue === 'object' && currentValue !== null) {
-        if (typeof value === 'object' && value !== null) {
-          value = { ...(currentValue as object), ...(value as object) };
-        }
+      if (isPlainObject(currentValue) && isPlainObject(value)) {
+        value = { ...currentValue, ...value };
       }
 
       (this.storage as Storage).setItem(this.id + key, JSON.stringify(value));
       return { key, value };
-    } catch {
-      return this.set(key, value);
+    } catch (error) {
+      if (error instanceof KeyNotFoundError) {
+        return this.set(key, value);
+      }
+
+      throw error;
     }
   }
 
@@ -335,10 +375,10 @@ export class LocalStorage implements SpaceAdapterInterface {
    * @returns Promise that resolves if key exists
    */
   async contains(key: string): Promise<void> {
-    const keys = await this.keys();
-    if (keys.includes(key)) {
-      return;
-    } else {
+    await this.open();
+    const rawValue = (this.storage as Storage).getItem(this.id + key);
+
+    if (rawValue === null) {
       throw new KeyNotFoundError(key);
     }
   }
@@ -375,6 +415,7 @@ export class LocalStorage implements SpaceAdapterInterface {
 
     for (const key of keys) {
       const rawValue = (this.storage as Storage).getItem(`${oldId}${key}`);
+
       if (rawValue !== null) {
         // Directly copy the raw value to avoid double-encoding
         (this.storage as Storage).setItem(this.id + key, rawValue);
@@ -409,6 +450,7 @@ export class LocalStorage implements SpaceAdapterInterface {
    */
   async keys(full: boolean = false): Promise<string[]> {
     await this.open();
+
     return Object.keys(this.storage as Storage).filter((key) => {
       return key.indexOf(this.id) === 0;
     }).map((key) => {
@@ -430,6 +472,29 @@ export class LocalStorage implements SpaceAdapterInterface {
     const value = await this.get(key);
     (this.storage as Storage).removeItem(this.id + key);
     return value;
+  }
+
+  /**
+   * How much room the space's keys and values take in the storage: two bytes
+   * per character (UTF-16, the way browsers count their quota), against a
+   * nominal 5 MB. It is approximate: browsers count and limit Web Storage
+   * differently, and every page of the site shares the room.
+   *
+   * @returns Promise resolving to the usage
+   */
+  async usage(): Promise<StorageUsage> {
+    await this.open();
+
+    const storage = this.storage as Storage;
+    let characters = 0;
+
+    for (const key of Object.keys(storage)) {
+      if (key.indexOf(this.id) === 0) {
+        characters += key.length + (storage.getItem(key)?.length ?? 0);
+      }
+    }
+
+    return { used: characters * 2, quota: NOMINAL_WEB_STORAGE_QUOTA, source: 'web-storage' };
   }
 
   /**

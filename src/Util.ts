@@ -4,8 +4,30 @@
  * ==============================
  */
 
-export type Callable<T = unknown> = (...args: unknown[]) => T | Promise<T>;
+/** Any function, synchronous or asynchronous, returning a T. */
+export type Callable<T = unknown> = (...args: any[]) => T | Promise<T>;
 
+/**
+ * A function made by `Util.debounce()`: calling it schedules the call, and it
+ * can drop or hurry a call it scheduled.
+ */
+export interface DebouncedFunction<T extends (...args: any[]) => unknown> {
+  (...args: Parameters<T>): void;
+
+  /**
+   * Drop the scheduled call, if there is one: for a component going away,
+   * whose callback must not run on what's left of it.
+   */
+  cancel(): void;
+
+  /** Make the scheduled call now instead of waiting, if there is one. */
+  flush(): void;
+
+  /** Whether a call is scheduled. */
+  readonly pending: boolean;
+}
+
+/** General utilities: UUIDs, debouncing and throttling, and calling a function as async. */
 export class Util {
   /**
    * Calls a function and ensures it returns a Promise.
@@ -15,11 +37,7 @@ export class Util {
    * @param args - Arguments to pass
    */
   static async callAsync<T = unknown>(callable: Callable<T>, context: unknown, ...args: unknown[]): Promise<T> {
-    try {
-      return await callable.apply(context, args);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    return callable.apply(context, args);
   }
 
   /**
@@ -46,23 +64,64 @@ export class Util {
   }
 
   /**
-   * Debounce a function call.
+   * Debounce a function call: the function runs once, `delay` milliseconds
+   * after the last of a burst of calls, with that call's arguments. The
+   * returned function can also `cancel()` the scheduled call, `flush()` it
+   * now, and tell whether one is `pending`.
    *
    * @param fn - Function to debounce
    * @param delay - Delay in milliseconds
+   *
+   * @example
+   * const save = Util.debounce((text: string) => draft.set('text', text), 500);
+   *
+   * editor.addEventListener('input', () => save(editor.value));
+   * window.addEventListener('pagehide', () => save.flush());
    */
-  static debounce<T extends (...args: unknown[]) => unknown>(fn: T, delay: number): (...args: Parameters<T>) => void {
+  static debounce<T extends (...args: any[]) => unknown>(fn: T, delay: number): DebouncedFunction<T> {
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let pendingArguments: Parameters<T> | null = null;
 
-    return (...args: Parameters<T>): void => {
+    const run = (): void => {
+      const args = pendingArguments as Parameters<T>;
+
+      timeoutId = null;
+      pendingArguments = null;
+      fn(...args);
+    };
+
+    const debounced = (...args: Parameters<T>): void => {
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
       }
-      timeoutId = setTimeout(() => {
-        fn(...args);
-        timeoutId = null;
-      }, delay);
+
+      pendingArguments = args;
+      timeoutId = setTimeout(run, delay);
     };
+
+    return Object.defineProperties(debounced, {
+      cancel: {
+        value: (): void => {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+          }
+
+          timeoutId = null;
+          pendingArguments = null;
+        },
+      },
+      flush: {
+        value: (): void => {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            run();
+          }
+        },
+      },
+      pending: {
+        get: (): boolean => timeoutId !== null,
+      },
+    }) as DebouncedFunction<T>;
   }
 
   /**
@@ -71,13 +130,14 @@ export class Util {
    * @param fn - Function to throttle
    * @param limit - Minimum time between calls in milliseconds
    */
-  static throttle<T extends (...args: unknown[]) => unknown>(fn: T, limit: number): (...args: Parameters<T>) => void {
+  static throttle<T extends (...args: any[]) => unknown>(fn: T, limit: number): (...args: Parameters<T>) => void {
     let inThrottle = false;
 
     return (...args: Parameters<T>): void => {
       if (!inThrottle) {
         fn(...args);
         inThrottle = true;
+
         setTimeout(() => {
           inThrottle = false;
         }, limit);
