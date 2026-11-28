@@ -46,11 +46,19 @@ export interface RemoteStorageConfiguration extends SpaceConfiguration {
 export type StorageValue = unknown;
 
 /**
- * Key-value result type
+ * What a write resolves with: the key, and the value stored under it.
  */
 export interface KeyValueResult {
   key: string;
   value: StorageValue;
+
+  /**
+   * Whether the write created the key (true) or replaced a value already
+   * stored under it (false). Space runs the create callbacks when it's true
+   * or missing, and the update callbacks when it's false. An adapter that
+   * can't tell (RemoteStorage: the server knows) leaves it out.
+   */
+  created?: boolean;
 }
 
 /**
@@ -66,9 +74,11 @@ export type UpgradeCallback<T = unknown> = (adapter: T, event?: IDBVersionChange
  * - `'estimate'`: the browser's estimate for the whole site
  *   (`navigator.storage.estimate()`: IndexedDB, Cache Storage…), not this
  *   space alone;
- * - `'memory'`: the values a MemoryStorage holds, as JSON text.
+ * - `'memory'`: the values a MemoryStorage holds, as JSON text;
+ * - any other name: a custom adapter's own measure (a file's size, say).
  */
-export type StorageUsageSource = 'web-storage' | 'estimate' | 'memory';
+// `string & {}` keeps the built-in names in editors' suggestions.
+export type StorageUsageSource = 'web-storage' | 'estimate' | 'memory' | (string & {});
 
 /**
  * How much room a space's data takes, and how much it may take.

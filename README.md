@@ -218,9 +218,10 @@ await storage.each((key, value) => {
 await storage.contains('user');
 
 // Callbacks
-storage.onCreate((key, value) => console.log('Created:', key));
-storage.onUpdate((key, value) => console.log('Updated:', key));
+storage.onCreate((key, value) => console.log('Created:', key));  // set() on a new key
+storage.onUpdate((key, value) => console.log('Updated:', key));  // update(), or set() on a key that exists
 storage.onDelete((key, value) => console.log('Deleted:', key));
+storage.onClear(() => console.log('Cleared'));
 
 // Transformations (modify data on get/set)
 storage.addTransformation({
@@ -245,6 +246,18 @@ const usage = await storage.usage();
 ```
 
 Every adapter answers the same way: `set()` and `update()` resolve with the value they stored (for `update()`, the merged value), which is also what the create and update callbacks receive. `update()` merges only when both the stored and the new value are plain objects (from any realm: an iframe's or a test runner's objects count), and replaces anything else.
+
+Their result also says whether the key was new: `{ key, value, created }`. `set()` runs the create callbacks when `created` is true, and the update callbacks when it replaced a stored value. RemoteStorage can't tell (the server knows), so it leaves `created` out and `set()` runs the create callbacks. `update()` always runs the update callbacks, even when it created the key.
+
+What happens on a write, in order:
+
+1. the set transformations, in the order they were added, on a copy of the value;
+2. the adapter's write;
+3. the callbacks, with the key and the value the adapter stored. One that throws is logged, and the others still run.
+
+Reads run the adapter's read, then the get transformations. `remove()` runs the delete callbacks, and `clear()` the clear callbacks, once the adapter is done.
+
+> **Upgrading from 0.7 or earlier:** `set()` on a key that already exists used to run the create callbacks. With LocalStorage, SessionStorage, IndexedDB and MemoryStorage it now runs the update callbacks. A listener that only did `onCreate()` to hear every write should listen to `onUpdate()` too.
 
 #### Adapters
 
@@ -299,21 +312,30 @@ const space = new Space(SpaceAdapter.MemoryStorage, { records });
 **Your own adapter** - Any class with the methods of `SpaceAdapterInterface` works, and gets the Space's callbacks and transformations for free
 ```typescript
 import { KeyNotFoundError, Space } from '@aegis-framework/artemis';
-import type { SpaceAdapterInterface, SpaceConfiguration } from '@aegis-framework/artemis';
+import type { SpaceAdapterInterface, SpaceConfiguration, StorageUsage } from '@aegis-framework/artemis';
+
+// Its own options sit next to the usual ones, declared optional
+type FileConfiguration = SpaceConfiguration & { directory?: string };
 
 class FileAdapter implements SpaceAdapterInterface {
   name: string;
   version: string;
   store: string;
+  directory: string;
 
-  constructor({ name = '', version = '', store = '' }: SpaceConfiguration) {
+  constructor({ name = '', version = '', store = '', directory }: FileConfiguration) {
+    if (directory === undefined) {
+      throw new TypeError('FileAdapter needs a directory.');
+    }
+
     this.name = name;
     this.version = version;
     this.store = store;
+    this.directory = directory;
   }
 
   async get(key: string) {
-    const value = await readFromDisk(key);
+    const value = await readFromDisk(this.directory, key);
 
     if (value === undefined) {
       throw new KeyNotFoundError(key); // what every adapter does for a missing key
@@ -322,11 +344,24 @@ class FileAdapter implements SpaceAdapterInterface {
     return value;
   }
 
-  // ...open, set, update, getAll, contains, upgrade, rename, key, keys,
-  // remove, clear, and optionally usage()
+  async set(key: string, value: unknown) {
+    const existed = await existsOnDisk(this.directory, key);
+    await writeToDisk(this.directory, key, value);
+
+    // `created` picks the create or the update callbacks; leave it out if you can't tell
+    return { key, value, created: !existed };
+  }
+
+  // Any name for how it measured
+  async usage(): Promise<StorageUsage> {
+    return { used: await directorySize(this.directory), quota: null, source: 'file' };
+  }
+
+  // ...open, update, getAll, contains, upgrade, rename, key, keys,
+  // remove and clear
 }
 
-const space = new Space(FileAdapter, { name: 'App' });
+const space = new Space(FileAdapter, { name: 'App', directory: 'saves' });
 ```
 
 #### Usage
@@ -339,6 +374,7 @@ const space = new Space(FileAdapter, { name: 'App' });
 | IndexedDB | The browser's estimate for the whole site | The site's quota | `'estimate'` |
 | MemoryStorage | Its values as JSON | `null` | `'memory'` |
 | RemoteStorage | (resolves `null`) | | |
+| Your own adapter | What its `usage()` measures | | Any name it gives |
 
 ```javascript
 const usage = await storage.usage();
@@ -805,8 +841,19 @@ const stopListening = Debug.onLevelSet((level, previous) => {
   console.log(`Debug level ${previous} → ${level}`);
 });
 
-// Warn once per id (WARNING+), for deprecations that would repeat
+// Warn once per id (WARNING+), for deprecations that would repeat.
+// Returns whether this call showed it.
 Debug.warnOnce('options.legacyName', 'legacyName is deprecated: use name.');
+
+// ...or say when it shows:
+// 'unless-silenced' also shows while no level is chosen, so a library's setup
+// warnings reach a developer who never set one; a page that chose a level
+// below WARNING stays quiet. While the page still loads, it waits until the
+// page's scripts ran (DOMContentLoaded) or a level is chosen.
+Debug.warnOnce({ id: 'csp:img', show: 'unless-silenced' }, 'Images are blocked by the Content Security Policy.');
+
+// 'always' shows whatever the level, NONE included
+Debug.warnOnce({ id: 'legacyHelper()', show: 'always' }, 'legacyHelper() is deprecated: use helper().');
 
 // Back to the page's default, for tests
 Debug.reset();
@@ -953,7 +1000,8 @@ import type {
   // Storage types
   SpaceConfiguration, StorageValue, KeyValueResult,
   UpgradeCallback, SpaceAdapterType, SpaceAdapterConstructor,
-  SpaceAdapterInterface, SpaceCallback, Transformation, TransformationFunction,
+  SpaceAdapterInterface, SpaceCallback, SpaceClearCallback, AnySpaceConfiguration,
+  Transformation, TransformationFunction,
   StorageUsage, StorageUsageSource,
   MemoryStorageConfiguration, MemoryStorageCopy,
 
@@ -961,7 +1009,7 @@ import type {
   FocusTrap, FocusTrapOptions,
 
   // Debug types
-  DebugLevelListener,
+  DebugLevelListener, WarnOnceOptions, WarnOnceShow,
 
   // Request types
   RequestData, RequestOptions,

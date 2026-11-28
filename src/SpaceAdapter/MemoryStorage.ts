@@ -112,12 +112,14 @@ export class MemoryStorage implements SpaceAdapterInterface {
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and value
+   * @returns Promise with key, value, and whether the key was new
    */
   async set(key: string, value: StorageValue): Promise<KeyValueResult> {
+    const created = !this.records.has(key);
+
     this.records.set(key, this.copy(value));
 
-    return { key, value };
+    return { key, value, created };
   }
 
   /**

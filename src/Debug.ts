@@ -25,6 +25,38 @@ export enum DebugLevel {
 export type DebugLevelListener = (level: DebugLevel, previous: DebugLevel) => void;
 
 /**
+ * When `Debug.warnOnce()` shows a warning:
+ * - `'at-warning-level'` (the default): while the level is WARNING or above,
+ *   like `warning()`;
+ * - `'unless-silenced'`: also while no level has been chosen (see
+ *   `levelChosen`), so a library's setup warnings reach a developer who never
+ *   set one, while a page that chose a level below WARNING stays quiet. One
+ *   given while the page still loads, before its own scripts could choose a
+ *   level, waits until they ran (`DOMContentLoaded`) or a level is chosen,
+ *   whichever comes first;
+ * - `'always'`: whatever the level, NONE included: for deprecations, which
+ *   must reach the developer.
+ */
+export type WarnOnceShow = 'at-warning-level' | 'unless-silenced' | 'always';
+
+/**
+ * What `Debug.warnOnce()` takes in place of a bare id.
+ */
+export interface WarnOnceOptions {
+  /** What the warning is about; one warning per id. */
+  id: string;
+
+  /** When to show it; `'at-warning-level'` by default. */
+  show?: WarnOnceShow;
+}
+
+/** A warning waiting for the page's scripts or a level, by id. */
+interface PendingWarning {
+  show: WarnOnceShow;
+  args: unknown[];
+}
+
+/**
  * What every copy of Artemis on the page shares about the debug level. A
  * page can hold two copies (an app's own bundle and a library's, a debug
  * bundle next to the main one); keeping this under a global symbol makes
@@ -36,6 +68,12 @@ interface DebugState {
   chosen: boolean;
   listeners: Set<DebugLevelListener>;
   warned: Set<string>;
+
+  /** `'unless-silenced'` warnings given while the page loaded, by id. */
+  pending: Map<string, PendingWarning>;
+
+  /** Whether a copy waits for the page's scripts or a level to decide them. */
+  waitingForPage: boolean;
 }
 
 /** The page's debug state: the one another copy of Artemis made, or a new one. */
@@ -44,6 +82,15 @@ const sharedState = (): DebugState => {
   const existing = holder[SHARED_STATE_KEY];
 
   if (existing !== undefined && typeof existing.level === 'number' && existing.listeners instanceof Set && existing.warned instanceof Set) {
+    // An older copy of Artemis made it without what later versions keep
+    if (!(existing.pending instanceof Map)) {
+      existing.pending = new Map();
+    }
+
+    if (typeof existing.waitingForPage !== 'boolean') {
+      existing.waitingForPage = false;
+    }
+
     return existing as DebugState;
   }
 
@@ -52,6 +99,8 @@ const sharedState = (): DebugState => {
     chosen: false,
     listeners: new Set(),
     warned: new Set(),
+    pending: new Map(),
+    waitingForPage: false,
   };
 
   holder[SHARED_STATE_KEY] = state;
@@ -60,6 +109,24 @@ const sharedState = (): DebugState => {
 };
 
 const STATE = sharedState();
+
+/** Whether the page is still loading, so its own scripts may not have run yet. */
+const pageIsLoading = (): boolean => {
+  return typeof document === 'object' && document !== null && document.readyState === 'loading';
+};
+
+/** Whether `warnOnce()` shows a warning now, keeps it quiet, or waits. */
+const warningVerdict = (show: WarnOnceShow): 'show' | 'quiet' | 'wait' => {
+  if (show === 'always') {
+    return 'show';
+  }
+
+  if (show === 'unless-silenced' && !STATE.chosen) {
+    return pageIsLoading() ? 'wait' : 'show';
+  }
+
+  return STATE.level >= DebugLevel.WARNING ? 'show' : 'quiet';
+};
 
 /** Whether a value is one of the DebugLevel values. */
 const isDebugLevel = (level: unknown): level is DebugLevel => {
@@ -174,6 +241,8 @@ export class Debug {
     STATE.level = DebugLevel.NONE;
     STATE.chosen = false;
     STATE.warned.clear();
+    STATE.pending.clear();
+    STATE.waitingForPage = false;
     Debug._level = DebugLevel.NONE;
   }
 
@@ -187,25 +256,87 @@ export class Debug {
   }
 
   /**
-   * Show a warning once for the page: later calls with the same `id` show
+   * Show a warning once for the page: later calls with the same id show
    * nothing, in any copy of Artemis. For deprecations and setup problems
    * that would otherwise repeat on every call. Like `warning()`, it shows
-   * only at WARNING or above; while the level hides it, it isn't marked as
-   * shown, so it still appears once a level shows warnings.
+   * only at WARNING or above, unless `show` says otherwise (see
+   * `WarnOnceShow`). While the level hides it, it isn't marked as shown, so
+   * it still appears on a later call once a level shows warnings.
    *
-   * @param id - What the warning is about; one warning per id
+   * @param id - What the warning is about (one warning per id), or the id
+   * with when to show it
    * @param args - Arguments to log
+   * @returns Whether this call showed the warning
    *
    * @example
    * Debug.warnOnce('options.legacyName', 'The legacyName option is deprecated: use name.');
+   *
+   * // A setup problem a developer should see without setting a level first
+   * Debug.warnOnce({ id: 'csp:img', show: 'unless-silenced' }, 'Images are blocked by the page\'s Content Security Policy.');
+   *
+   * // A deprecation, shown even at NONE
+   * Debug.warnOnce({ id: 'legacyHelper()', show: 'always' }, 'legacyHelper() is deprecated: use helper().');
    */
-  static warnOnce(id: string, ...args: unknown[]): void {
-    if (STATE.level < DebugLevel.WARNING || STATE.warned.has(id)) {
+  static warnOnce(id: string | WarnOnceOptions, ...args: unknown[]): boolean {
+    const { id: warningId, show = 'at-warning-level' } = typeof id === 'string' ? { id } : id;
+
+    if (STATE.warned.has(warningId)) {
+      return false;
+    }
+
+    const verdict = warningVerdict(show);
+
+    if (verdict === 'wait') {
+      STATE.pending.set(warningId, { show, args });
+      Debug.waitForPage();
+
+      return false;
+    }
+
+    if (verdict === 'quiet') {
+      return false;
+    }
+
+    STATE.warned.add(warningId);
+    STATE.pending.delete(warningId);
+    console.warn(...args);
+
+    return true;
+  }
+
+  /**
+   * Decide the waiting warnings once the page's scripts ran or a level is
+   * chosen, whichever comes first.
+   */
+  private static waitForPage(): void {
+    if (STATE.waitingForPage) {
       return;
     }
 
-    STATE.warned.add(id);
-    console.warn(...args);
+    STATE.waitingForPage = true;
+
+    const decide = (): void => {
+      stopFollowingLevel();
+      document.removeEventListener('DOMContentLoaded', decide);
+
+      if (!STATE.waitingForPage) {
+        return;
+      }
+
+      STATE.waitingForPage = false;
+
+      const pending = [...STATE.pending];
+
+      STATE.pending.clear();
+
+      for (const [id, { show, args }] of pending) {
+        Debug.warnOnce({ id, show }, ...args);
+      }
+    };
+
+    const stopFollowingLevel = Debug.onLevelSet(decide);
+
+    document.addEventListener('DOMContentLoaded', decide, { once: true });
   }
 
   /**

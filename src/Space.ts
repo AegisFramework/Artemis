@@ -36,6 +36,17 @@ export type SpaceAdapterType = SpaceAdapterInterface;
 export type SpaceCallback = (key: string, value: StorageValue) => void;
 
 /**
+ * What `onClear()` calls once `clear()` emptied the space.
+ */
+export type SpaceClearCallback = () => void;
+
+/**
+ * The configuration a Space takes: a built-in adapter's, or a custom
+ * adapter's own (its constructor receives every property given here).
+ */
+export type AnySpaceConfiguration = SpaceConfiguration | IndexedDBConfiguration | RemoteStorageConfiguration | MemoryStorageConfiguration | (SpaceConfiguration & Record<string, unknown>);
+
+/**
  * Transformation function type
  */
 export type TransformationFunction = (key: string, value: StorageValue) => StorageValue;
@@ -53,6 +64,15 @@ export interface Transformation {
  * Space provides a simple wrapper for different Storage APIs. It aims to
  * provide data independence through storage namespaces and versioning, allowing
  * transparent data formatting and content modifications through versions.
+ *
+ * A write runs in this order: the set transformations (in the order they were
+ * added, on a copy of the value), the adapter's write, then the callbacks,
+ * which receive the key and the value the adapter stored. `set()` runs the
+ * create callbacks for a key it created and the update callbacks for one it
+ * replaced; `update()` runs the update callbacks; `remove()` the delete
+ * callbacks; `clear()` the clear callbacks. A callback that throws is logged
+ * and doesn't stop the others. Reads run the adapter's read, then the get
+ * transformations.
  */
 export class Space {
   private _configuration: SpaceConfiguration;
@@ -62,6 +82,7 @@ export class Space {
     create: SpaceCallback[];
     update: SpaceCallback[];
     delete: SpaceCallback[];
+    clear: SpaceClearCallback[];
   };
 
   public transformations: Record<string, Transformation>;
@@ -73,7 +94,7 @@ export class Space {
    * @param adapter - Space Adapter to use
    * @param configuration - Configuration object for the space
    */
-  constructor(adapter: SpaceAdapterConstructor = SpaceAdapter.LocalStorage, configuration: SpaceConfiguration | IndexedDBConfiguration | RemoteStorageConfiguration | MemoryStorageConfiguration = {}) {
+  constructor(adapter: SpaceAdapterConstructor = SpaceAdapter.LocalStorage, configuration: AnySpaceConfiguration = {}) {
     // Assign the provided configuration to the default one
     this._configuration = { name: '', version: '', store: '', ...configuration };
 
@@ -85,6 +106,7 @@ export class Space {
       create: [],
       update: [],
       delete: [],
+      clear: [],
     };
 
     // A transformation is an object that can contain set and get functions
@@ -165,23 +187,33 @@ export class Space {
   }
 
   /**
-   * Store a key-value pair
+   * Call every callback in `callbacks` with `parameters`. One that throws is
+   * logged, and the rest still run.
+   */
+  private runCallbacks<T extends unknown[]>(callbacks: Array<(...parameters: T) => void>, ...parameters: T): void {
+    for (const callback of callbacks) {
+      try {
+        callback.call(null, ...parameters);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  }
+
+  /**
+   * Store a key-value pair. Runs the create callbacks when the key is new,
+   * and the update callbacks when it replaced a stored value. An adapter
+   * that can't tell (RemoteStorage) runs the create callbacks.
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and value
+   * @returns Promise with key, value, and (when the adapter can tell) whether the key was new
    */
   async set(key: string, value: StorageValue): Promise<KeyValueResult> {
     const transformedValue = this.applySetTransformations(key, value);
     const result = await this.adapter.set(key, transformedValue);
 
-    for (const callback of this.callbacks.create) {
-      try {
-        callback.call(null, result.key, result.value);
-      } catch (error) {
-        console.error(error);
-      }
-    }
+    this.runCallbacks(result.created === false ? this.callbacks.update : this.callbacks.create, result.key, result.value);
 
     return result;
   }
@@ -198,13 +230,7 @@ export class Space {
     const transformedValue = this.applySetTransformations(key, value);
     const result = await this.adapter.update(key, transformedValue);
 
-    for (const callback of this.callbacks.update) {
-      try {
-        callback.call(null, result.key, result.value);
-      } catch (error) {
-        console.error(error);
-      }
-    }
+    this.runCallbacks(this.callbacks.update, result.key, result.value);
 
     return result;
   }
@@ -288,7 +314,9 @@ export class Space {
   }
 
   /**
-   * Add a callback function to be run every time a value is created.
+   * Add a callback function to be run every time `set()` writes a key that
+   * didn't exist. (An adapter that can't tell, like RemoteStorage, reports
+   * every `set()` here.)
    *
    * @param callback - Callback Function. Key and Value pair will be sent as parameters.
    */
@@ -297,7 +325,8 @@ export class Space {
   }
 
   /**
-   * Add a callback function to be run every time a value is updated.
+   * Add a callback function to be run every time a stored value changes:
+   * `update()`, or `set()` on a key that already existed.
    *
    * @param callback - Callback Function. Key and Value pair will be sent as parameters.
    */
@@ -312,6 +341,20 @@ export class Space {
    */
   onDelete(callback: SpaceCallback): void {
     this.callbacks.delete.push(callback);
+  }
+
+  /**
+   * Add a callback function to be run every time `clear()` empties the space.
+   *
+   * @param callback - Callback Function, called without parameters.
+   *
+   * @example
+   * space.onClear(() => {
+   *   cachedSize = 0;
+   * });
+   */
+  onClear(callback: SpaceClearCallback): void {
+    this.callbacks.clear.push(callback);
   }
 
   /**
@@ -363,23 +406,18 @@ export class Space {
   async remove(key: string): Promise<void> {
     const value = await this.adapter.remove(key);
 
-    // Run the callback for deletions
-    for (const callback of this.callbacks.delete) {
-      try {
-        callback.call(null, key, value);
-      } catch (error) {
-        console.error(error);
-      }
-    }
+    this.runCallbacks(this.callbacks.delete, key, value);
   }
 
   /**
-   * Clear the entire space
+   * Clear the entire space, then run the clear callbacks.
    *
    * @returns Promise for the clear operation
    */
-  clear(): Promise<void> {
-    return this.adapter.clear();
+  async clear(): Promise<void> {
+    await this.adapter.clear();
+
+    this.runCallbacks(this.callbacks.clear);
   }
 
   /**

@@ -227,32 +227,40 @@ export class IndexedDB implements SpaceAdapterInterface {
   }
 
   /**
-   * Resolve the key to write for a user-facing string key: the literal
-   * string key when a record is already stored under it (so it is updated
-   * in place rather than shadowed), otherwise the coerced numeric key for
-   * canonical generated-key strings, or the string key unchanged.
+   * The key a record for a user-facing string key is stored under, the way
+   * findEntry() looks for it: the literal string key first, then the
+   * coerced numeric key of a canonical generated-key string. Undefined when
+   * neither holds a record. Reads keys only, never the values.
    *
    * @param store - Object store to check
    * @param key - User-facing string key
-   * @returns The key to write with
+   * @returns The stored key, or undefined
    */
-  private resolveWriteKey(store: IDBObjectStore, key: string): Promise<IDBValidKey> {
+  private existingKey(store: IDBObjectStore, key: string): Promise<IDBValidKey | undefined> {
     const numericKey = this.coercibleNumericKey(key);
 
-    if (typeof numericKey === 'undefined') {
-      return Promise.resolve(key);
-    }
-
-    return new Promise((resolve, reject) => {
-      const op = store.getKey(key);
+    const lookUp = (candidate: IDBValidKey): Promise<boolean> => new Promise((resolve, reject) => {
+      const op = store.getKey(candidate);
 
       op.addEventListener('success', () => {
-        resolve(typeof op.result === 'undefined' ? numericKey : key);
+        resolve(typeof op.result !== 'undefined');
       });
 
       op.addEventListener('error', () => {
         reject(new Error(`Failed to set key "${key}": ${op.error?.message}`));
       });
+    });
+
+    return lookUp(key).then(async (found) => {
+      if (found) {
+        return key;
+      }
+
+      if (typeof numericKey === 'undefined') {
+        return undefined;
+      }
+
+      return (await lookUp(numericKey)) ? numericKey : undefined;
     });
   }
 
@@ -451,7 +459,7 @@ export class IndexedDB implements SpaceAdapterInterface {
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and value
+   * @returns Promise with key, value, and whether the key was new
    */
   async set(key: string | null = null, value: StorageValue): Promise<KeyValueResult> {
     await this.open();
@@ -462,11 +470,16 @@ export class IndexedDB implements SpaceAdapterInterface {
 
     const done = committed(store.transaction, `Failed to set key "${key}"`);
 
-    // A record explicitly stored under the literal string key must be
-    // updated in place: writing under the coerced numeric key would shadow
-    // it, and reads prefer the string key.
+    // A record already stored under the key is replaced in place: under
+    // the literal string key when it exists (writing under the coerced
+    // numeric key would shadow it, and reads prefer the string key),
+    // otherwise under the coerced numeric key of a canonical generated-key
+    // string. Looked up in the same transaction, so the answer holds.
+    const existing = key === null ? undefined : await this.existingKey(store, key);
+    const created = typeof existing === 'undefined';
+
     const writeKey = key !== null && this.keyPath === null
-      ? await this.resolveWriteKey(store, key)
+      ? existing ?? this.coercibleNumericKey(key) ?? key
       : key;
 
     const written = new Promise<KeyValueResult>((resolve, reject) => {
@@ -483,7 +496,7 @@ export class IndexedDB implements SpaceAdapterInterface {
       }
 
       op.addEventListener('success', (event) => {
-        resolve({ key: String((event.target as IDBRequest).result), value });
+        resolve({ key: String((event.target as IDBRequest).result), value, created });
       });
 
       op.addEventListener('error', (event) => {
@@ -533,7 +546,7 @@ export class IndexedDB implements SpaceAdapterInterface {
         : store.put(mergedValue, entry.storedKey);
 
       op.addEventListener('success', (event) => {
-        resolve({ key: String((event.target as IDBRequest).result), value: mergedValue });
+        resolve({ key: String((event.target as IDBRequest).result), value: mergedValue, created: false });
       });
 
       op.addEventListener('error', (event) => {

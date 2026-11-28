@@ -489,3 +489,205 @@ describe('usage', () => {
     expect(await space.usage()).toBeNull();
   });
 });
+
+describe('create and update callbacks', () => {
+  /** A space that records which callbacks ran, as [kind, key]. */
+  const recordingCallbacks = (space: Space): string[][] => {
+    const events: string[][] = [];
+
+    space.onCreate((key) => {
+      events.push(['create', key]);
+    });
+
+    space.onUpdate((key) => {
+      events.push(['update', key]);
+    });
+
+    return events;
+  };
+
+  test('set() runs the create callbacks for a new key, and the update callbacks for one it replaces', async () => {
+    useWebStorage({ localStorage: new FakeStorage(), sessionStorage: new FakeStorage() });
+
+    const spaces = {
+      LocalStorage: new Space(SpaceAdapter.LocalStorage, { name: 'Callbacks' }),
+      SessionStorage: new Space(SpaceAdapter.SessionStorage, { name: 'Callbacks' }),
+      IndexedDB: new Space(SpaceAdapter.IndexedDB, { name: 'Callbacks', version: '1', store: 'values' }),
+      'IndexedDB with a keyPath': new Space(SpaceAdapter.IndexedDB, { name: 'CallbacksKeyPath', version: '1', store: 'values', props: { keyPath: 'id' } }),
+      MemoryStorage: new Space(SpaceAdapter.MemoryStorage),
+    };
+
+    for (const [name, space] of Object.entries(spaces)) {
+      const events = recordingCallbacks(space);
+
+      const first = await space.set('save', { chapter: 1 });
+      const second = await space.set('save', { chapter: 2 });
+
+      expect({ name, events }).toEqual({ name, events: [['create', 'save'], ['update', 'save']] });
+      expect({ name, created: [first.created, second.created] }).toEqual({ name, created: [true, false] });
+    }
+  });
+
+  test('IndexedDB: set(null) creates, and set() on the key it generated replaces that record', async () => {
+    const space = new Space(SpaceAdapter.IndexedDB, { name: 'CallbacksGenerated', version: '1', store: 'values', props: { autoIncrement: true } });
+    const events = recordingCallbacks(space);
+
+    const generated = await space.adapter.set(null, { chapter: 1 });
+
+    expect(generated.created).toBe(true);
+
+    const replaced = await space.set(generated.key, { chapter: 2 });
+
+    expect(replaced.created).toBe(false);
+    expect(events).toEqual([['update', generated.key]]);
+    expect(await space.keys()).toEqual([generated.key]);
+    expect(await space.get(generated.key)).toEqual({ chapter: 2 });
+  });
+
+  test('update() runs the update callbacks, and its result says whether it created the key', async () => {
+    const space = new Space(SpaceAdapter.MemoryStorage);
+    const events = recordingCallbacks(space);
+
+    const created = await space.update('settings', { volume: 1 });
+    const merged = await space.update('settings', { language: 'en' });
+
+    expect(events).toEqual([['update', 'settings'], ['update', 'settings']]);
+    expect([created.created, merged.created]).toEqual([true, false]);
+  });
+
+  test('RemoteStorage can\'t tell, so set() runs the create callbacks, as before', async () => {
+    CLEANUPS.push(withGlobal('fetch', async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })));
+
+    const space = new Space(SpaceAdapter.RemoteStorage, { endpoint: 'https://api.example.test/' });
+    const events = recordingCallbacks(space);
+
+    const result = await space.set('save', { chapter: 1 });
+    await space.set('save', { chapter: 2 });
+
+    expect(result.created).toBeUndefined();
+    expect(events).toEqual([['create', 'save'], ['create', 'save']]);
+  });
+
+  test('a custom adapter that doesn\'t say whether it created the key runs the create callbacks', async () => {
+    class LegacyAdapter extends SpaceAdapter.MemoryStorage {
+      override async set(key: string, value: unknown) {
+        const { value: stored } = await super.set(key, value);
+
+        return { key, value: stored };
+      }
+    }
+
+    const space = new Space(LegacyAdapter);
+    const events = recordingCallbacks(space);
+
+    await space.set('save', 1);
+    await space.set('save', 2);
+
+    expect(events).toEqual([['create', 'save'], ['create', 'save']]);
+  });
+
+  test('the callbacks receive the value the set transformations produced', async () => {
+    const space = new Space(SpaceAdapter.MemoryStorage);
+    const updated: unknown[] = [];
+
+    space.addTransformation({ id: 'double', set: (_key, value) => (value as number) * 2 });
+
+    space.onUpdate((_key, value) => {
+      updated.push(value);
+    });
+
+    await space.set('score', 1);
+    await space.set('score', 5);
+
+    expect(updated).toEqual([10]);
+  });
+});
+
+describe('clear callbacks', () => {
+  test('clear() runs them once the adapter emptied the space', async () => {
+    const records = new Map<string, unknown>([['save', 1], ['settings', 2]]);
+    const space = new Space(SpaceAdapter.MemoryStorage, { records });
+    const sizes: number[] = [];
+
+    space.onClear(() => {
+      sizes.push(records.size);
+    });
+
+    await space.clear();
+
+    expect(sizes).toEqual([0]);
+  });
+
+  test('one that throws is logged, and the others still run', async () => {
+    const space = new Space(SpaceAdapter.MemoryStorage);
+    const heard: string[] = [];
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+
+    space.onClear(() => {
+      throw new Error('listener failed');
+    });
+
+    space.onClear(() => {
+      heard.push('second');
+    });
+
+    let logged: number | undefined;
+
+    try {
+      await space.clear();
+      logged = errors.mock.calls.length;
+    } finally {
+      errors.mockRestore();
+    }
+
+    expect(heard).toEqual(['second']);
+    expect(logged).toBe(1);
+  });
+
+  test('a clear that fails runs none', async () => {
+    class FailingClear extends SpaceAdapter.MemoryStorage {
+      override async clear(): Promise<void> {
+        throw new Error('disk full');
+      }
+    }
+
+    const space = new Space(FailingClear);
+    let heard = false;
+
+    space.onClear(() => {
+      heard = true;
+    });
+
+    await expect(space.clear()).rejects.toThrow('disk full');
+    expect(heard).toBe(false);
+  });
+});
+
+describe('custom adapters', () => {
+  test('receive every property of the configuration, their own included', () => {
+    const received: Record<string, unknown>[] = [];
+
+    class BridgeAdapter extends SpaceAdapter.MemoryStorage {
+      constructor(configuration: Record<string, unknown>) {
+        super(configuration);
+        received.push(configuration);
+      }
+    }
+
+    const bridge = { send: () => {} };
+
+    new Space(BridgeAdapter, { name: 'Game', bridge });
+
+    expect(received[0]).toMatchObject({ name: 'Game', bridge });
+  });
+
+  test('can report usage measured their own way', async () => {
+    class FileAdapter extends SpaceAdapter.MemoryStorage {
+      override async usage() {
+        return { used: 1234, quota: null, source: 'file' };
+      }
+    }
+
+    expect(await new Space(FileAdapter).usage()).toEqual({ used: 1234, quota: null, source: 'file' });
+  });
+});

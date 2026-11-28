@@ -70,7 +70,8 @@ describe('Focus.trap()', () => {
   });
 
   test('a container with nothing to tab to takes the focus, until the trap deactivates', () => {
-    page('<div id="alert">Saved.</div>');
+    page('<button id="opener">Open</button><div id="alert">Saved.</div>');
+    element('#opener').focus();
 
     const trap = Focus.trap(element('#alert'));
     trap.activate();
@@ -78,9 +79,13 @@ describe('Focus.trap()', () => {
     expect(document.activeElement).toBe(element('#alert'));
     expect(element('#alert').getAttribute('tabindex')).toBe('-1');
     expect(pressKey('Tab').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(element('#alert'));
+    expect(pressKey('Tab', { shiftKey: true }).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(element('#alert'));
 
     trap.deactivate();
     expect(element('#alert').hasAttribute('tabindex')).toBe(false);
+    expect(document.activeElement).toBe(element('#opener'));
   });
 
   test('only the newest trap holds the focus, and the one under it takes over when it goes', () => {
@@ -115,6 +120,179 @@ describe('Focus.trap()', () => {
 
     expect(first.active).toBe(false);
     expect(second.active).toBe(false);
+  });
+});
+
+describe('Focus.trap() where the focus goes', () => {
+  test('initialFocus is also where focus that leaves the container comes back to', () => {
+    page('<button id="outside">Outside</button><div id="viewer" tabindex="-1"><button>Close</button></div>');
+
+    const trap = Focus.trap(element('#viewer'), { initialFocus: () => element('#viewer') });
+    trap.activate();
+    expect(document.activeElement).toBe(element('#viewer'));
+
+    element('#outside').focus();
+    expect(document.activeElement).toBe(element('#viewer'));
+  });
+
+  test('an initialFocus outside the container falls back to the first focusable element', () => {
+    page('<button id="outside">Outside</button><div id="dialog"><button id="first">One</button></div>');
+
+    Focus.trap(element('#dialog'), { initialFocus: element('#outside') }).activate();
+
+    expect(document.activeElement).toBe(element('#first'));
+  });
+
+  test('deactivating leaves the focus where it is when the opener left the page', () => {
+    page('<button id="opener">Open</button><div id="dialog"><button id="first">One</button></div>');
+    element('#opener').focus();
+
+    const trap = Focus.trap(element('#dialog'));
+    trap.activate();
+    element('#opener').remove();
+    trap.deactivate();
+
+    expect(document.activeElement).toBe(element('#first'));
+  });
+
+  test('a container that left the page no longer pulls the focus back', () => {
+    page('<button id="outside">Outside</button><div id="dialog"><button>One</button></div>');
+
+    const trap = Focus.trap(element('#dialog'));
+    trap.activate();
+    element('#dialog').remove();
+
+    element('#outside').focus();
+    expect(document.activeElement).toBe(element('#outside'));
+  });
+
+  test('a container with nothing to tab to pulls back focus that leaves it', () => {
+    page('<div id="notice" role="alertdialog">Rotate your device.</div><button id="behind">Behind</button>');
+
+    Focus.trap(element('#notice')).activate();
+    element('#behind').focus();
+
+    expect(document.activeElement).toBe(element('#notice'));
+  });
+
+  test('a tabindex the container already had stays when the trap deactivates', () => {
+    page('<div id="notice" tabindex="-1">Rotate your device.</div>');
+
+    const trap = Focus.trap(element('#notice'));
+    trap.activate();
+    trap.deactivate();
+
+    expect(element('#notice').getAttribute('tabindex')).toBe('-1');
+  });
+});
+
+describe('Focus.trap() stacked', () => {
+  const stackedPage = (): void => {
+    page(`
+      <button id="outside">Outside</button>
+      <div id="below"><button id="below-first">Below</button></div>
+      <div id="above"><button id="above-first">Above</button></div>
+    `);
+  };
+
+  test('a buried trap doesn\'t pull the focus into its own container', () => {
+    stackedPage();
+
+    Focus.trap(element('#below')).activate();
+    Focus.trap(element('#above')).activate();
+
+    const buried = spyOn(element('#below-first'), 'focus');
+
+    element('#outside').focus();
+
+    expect(buried).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(element('#above-first'));
+  });
+
+  test('a buried trap holds the focus again once the trap above it deactivates', () => {
+    stackedPage();
+
+    const below = Focus.trap(element('#below'));
+    const above = Focus.trap(element('#above'));
+
+    below.activate();
+    above.activate();
+    above.deactivate();
+
+    element('#outside').focus();
+    expect(document.activeElement).toBe(element('#below-first'));
+  });
+
+  test('deactivating the buried trap first leaves the one above in charge', () => {
+    stackedPage();
+
+    const below = Focus.trap(element('#below'));
+    const above = Focus.trap(element('#above'));
+
+    below.activate();
+    above.activate();
+    below.deactivate();
+
+    expect(above.isTopmost()).toBe(true);
+    element('#outside').focus();
+    expect(document.activeElement).toBe(element('#above-first'));
+  });
+});
+
+describe('Focus.trap() Tab from where Tab doesn\'t reach', () => {
+  // An image viewer that takes the focus itself when it opens: Shift+Tab from
+  // there must reach its last control, rather than leave the container and be
+  // pulled straight back to the viewer.
+  const viewerPage = (): void => {
+    page(`
+      <button id="outside-a">Outside A</button>
+      <div id="viewer" tabindex="-1">
+        <button id="close">Close</button>
+        <span id="caption" tabindex="-1">Caption</span>
+        <button id="next">Next</button>
+      </div>
+      <button id="outside-b">Outside B</button>
+    `);
+  };
+
+  test('Shift+Tab from the focused container reaches the last control, and Tab the first', () => {
+    viewerPage();
+
+    const trap = Focus.trap(element('#viewer'), { initialFocus: () => element('#viewer') });
+    trap.activate();
+
+    pressKey('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(element('#next'));
+
+    element('#viewer').focus();
+    pressKey('Tab');
+    expect(document.activeElement).toBe(element('#close'));
+  });
+
+  test('from an element only scripts focus, Tab goes on in document order', () => {
+    viewerPage();
+    Focus.trap(element('#viewer'), { initialFocus: () => element('#viewer') }).activate();
+
+    element('#caption').focus();
+    pressKey('Tab');
+    expect(document.activeElement).toBe(element('#next'));
+
+    element('#caption').focus();
+    pressKey('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(element('#close'));
+  });
+
+  test('a buried trap leaves Tab to the trap above it', () => {
+    viewerPage();
+    document.body.insertAdjacentHTML('beforeend', '<div id="alert"><button id="ok">OK</button><button id="cancel">Cancel</button></div>');
+
+    Focus.trap(element('#viewer'), { initialFocus: () => element('#viewer') }).activate();
+    Focus.trap(element('#alert')).activate();
+    expect(document.activeElement).toBe(element('#ok'));
+
+    // Natively, Tab moves from OK to Cancel: neither trap steps in.
+    expect(pressKey('Tab').defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(element('#ok'));
   });
 });
 

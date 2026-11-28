@@ -290,12 +290,17 @@ export class LocalStorage implements SpaceAdapterInterface {
    *
    * @param key - Key with which this value will be saved
    * @param value - Value to save
-   * @returns Promise with key and value
+   * @returns Promise with key, value, and whether the key was new
    */
   async set(key: string, value: StorageValue): Promise<KeyValueResult> {
     await this.open();
-    (this.storage as Storage).setItem(this.id + key, JSON.stringify(value));
-    return { key, value };
+
+    const storage = this.storage as Storage;
+    const created = storage.getItem(this.id + key) === null;
+
+    storage.setItem(this.id + key, JSON.stringify(value));
+
+    return { key, value, created };
   }
 
   /**
@@ -316,7 +321,7 @@ export class LocalStorage implements SpaceAdapterInterface {
       }
 
       (this.storage as Storage).setItem(this.id + key, JSON.stringify(value));
-      return { key, value };
+      return { key, value, created: false };
     } catch (error) {
       if (error instanceof KeyNotFoundError) {
         return this.set(key, value);
