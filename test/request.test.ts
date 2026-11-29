@@ -146,6 +146,30 @@ describe('Request query strings', () => {
   });
 });
 
+describe('Request relative addresses', () => {
+  const page = (): { setURL: (url: string) => void } => (window as unknown as { happyDOM: { setURL: (url: string) => void } }).happyDOM;
+
+  // Resolved against the site's root, a page in a folder of the site asked
+  // for its files at the root, as a game served from a folder (itch.io)
+  // found when its music didn't load.
+  test('a relative address is resolved against the page, not the site\'s root', async () => {
+    const calls = mockFetch(() => new Response('', { status: 200 }));
+    const previous = location.href;
+
+    page().setURL('https://games.example.test/my-game/index.html');
+
+    try {
+      await Request.get('assets/music/theme.mp3');
+      await Request.get('/api/scores');
+
+      expect(calls[0].url).toBe('https://games.example.test/my-game/assets/music/theme.mp3');
+      expect(calls[1].url).toBe('https://games.example.test/api/scores');
+    } finally {
+      page().setURL(previous);
+    }
+  });
+});
+
 describe('Request FormData bodies', () => {
   test('removes a user-set Content-Type with unusual casing when sending FormData', async () => {
     const calls = mockFetch(() => new Response('', { status: 200 }));

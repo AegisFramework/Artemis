@@ -104,7 +104,11 @@ export class Request {
   }
 
   /**
-   * Parse a URL safely
+   * Parse a URL safely. A relative address is resolved against the page's
+   * own address (`document.baseURI`), as `fetch()` and the browser resolve
+   * it: against the site's root, a page in a folder of a site
+   * (`https://example.com/game/`) would ask for `assets/theme.mp3` at
+   * `https://example.com/assets/theme.mp3`.
    *
    * @param url - URL to parse
    */
@@ -113,7 +117,7 @@ export class Request {
       return new URL(url);
     } catch {
       try {
-        return new URL(url, window.location.origin);
+        return new URL(url, typeof document !== 'undefined' && document.baseURI ? document.baseURI : window.location.href);
       } catch (error) {
         throw new Error(`Invalid URL: "${url}"`, { cause: error });
       }
